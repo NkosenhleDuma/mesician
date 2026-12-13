@@ -7,7 +7,21 @@ import { medianOf } from "./noise";
 import type { CapturedPluck } from "./segmenter";
 import type { PluckQuality, PluckVerdict } from "@/lib/audio-detection/profiles/schema";
 
-const REJECTS = new Set(["clipped", "double-pluck", "low-snr", "short-sustain", "wrong-pitch"]);
+/** Every reason `assessPluck` can emit. Add copy in `reasonText` when this list grows. */
+export const QUALITY_REASONS = [
+  "clipped",
+  "double-pluck",
+  "low-snr",
+  "short-sustain",
+  "wrong-pitch",
+  "octave-error",
+  "low-pitch-confidence",
+  "impure",
+] as const;
+
+export type QualityReason = (typeof QUALITY_REASONS)[number];
+
+const REJECTS = new Set<QualityReason>(["clipped", "double-pluck", "low-snr", "short-sustain", "wrong-pitch"]);
 
 export function expectedPluckHz(
   profile: Pick<GuitarProfile, "strings" | "referenceA4Hz" | "openStringCents">,
@@ -64,7 +78,7 @@ export function assessPluck(
     /** Mean raw sustain frame, length F. */
     sustainSpectrum: Float32Array;
   },
-): { quality: PluckQuality; verdict: PluckVerdict; reasons: string[]; sustainEndIndex: number } {
+): { quality: PluckQuality; verdict: PluckVerdict; reasons: QualityReason[]; sustainEndIndex: number } {
   const { cfg, feature } = ctx;
   const sr = feature.analysisRate;
   const pcm = captured.pcm;
@@ -103,7 +117,7 @@ export function assessPluck(
   const f0 = yinHz ?? ctx.expectedHz;
   const purity = harmonicPurity(ctx.sustainSpectrum, f0, feature);
 
-  const reasons: string[] = [];
+  const reasons: QualityReason[] = [];
   if (peak >= cfg.maxPeak || captured.clippedSource) reasons.push("clipped");
   if (captured.secondOnset) reasons.push("double-pluck");
   if (snrDb < cfg.minSnrDb) reasons.push("low-snr");

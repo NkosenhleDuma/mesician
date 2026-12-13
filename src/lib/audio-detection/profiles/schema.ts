@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import { FeatureConfigSchema, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import type { ColumnInfo, GuitarProfile, Intensity, StringNumber } from "@/lib/audio-detection/shared/types";
 
@@ -142,12 +143,10 @@ export interface TraceRecord {
   K: number;
   /** Length `frames * K`. */
   activations?: Float32Array;
-  /** Narrowed to `FrameSummary[]` in M3B. */
-  summaries?: unknown[];
-  /** Narrowed to `DetectorEvent[]` in M3B. */
-  events: unknown[];
+  summaries?: FrameSummary[];
+  events: DetectorEvent[];
   /** Events as emitted live, kept for comparison with the offline re-analysis. */
-  liveEvents?: unknown[];
+  liveEvents?: DetectorEvent[];
   /** M4 annotation. */
   annotations?: unknown;
   labelsSource?: "manual" | "auto-validation";

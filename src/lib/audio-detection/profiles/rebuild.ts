@@ -32,7 +32,11 @@ export type RebuildClient = {
 
 const BATCH = 32;
 
-function recomputeNoise(pcm: Int16Array, feature: FeatureConfig): { spectrum: Float32Array; rms: number; frames: Float32Array; n: number } {
+/** Re-derives the noise floor from a stored analysis-rate silence capture. */
+export function recomputeNoise(
+  pcm: Int16Array,
+  feature: FeatureConfig,
+): { spectrum: Float32Array; rms: number; frames: Float32Array; n: number } {
   const samples = int16ToFloat(pcm);
   const framer = new StftFramer({ fftSize: feature.fftSize, hop: feature.hop });
   const extractor = new FeatureExtractor({ ...feature, noiseSubtract: false });

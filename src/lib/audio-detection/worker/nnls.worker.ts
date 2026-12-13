@@ -6,7 +6,9 @@ import { floatToInt16, int16ToFloat } from "@/lib/audio-detection/calibration/pc
 import { assessPluck } from "@/lib/audio-detection/calibration/quality";
 import { PluckSegmenter, type CapturedPluck } from "@/lib/audio-detection/calibration/segmenter";
 import { buildDictionary } from "@/lib/audio-detection/calibration/template-builder";
+import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import { benchmarkFrames, percentileOf, type BenchResult } from "@/lib/audio-detection/nnls/benchmark";
+import { DetectionEngine, type EngineSession, type EngineSinks } from "@/lib/audio-detection/nnls/engine";
 import { createTsSolver } from "@/lib/audio-detection/nnls/solver-ts";
 import { createBestSolver, loadWasmModule, simdSupported, wasmModuleUrl } from "@/lib/audio-detection/nnls/solver-wasm";
 import type { NnlsSolver, SolverParams } from "@/lib/audio-detection/nnls/solver-types";
@@ -15,15 +17,19 @@ import {
   synthHarmonicDictionary,
   type HarmonicGrid,
 } from "@/lib/audio-detection/nnls/synthetic-dictionary";
+import type { CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
 import {
   DEFAULT_DETECTOR_CONFIG,
   mergeDetectorConfig,
   type CalibrationConfig,
+  type DeepPartial,
   type DetectorConfig,
   type SolverConfig,
 } from "@/lib/audio-detection/shared/config";
-import { featureBinRange, featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
-import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
+import { canonicalFeatureJson, featureBinRange, featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
+import type { GuitarProfile, Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
+import { TraceStore } from "@/lib/audio-detection/debug/trace-store";
+import { Fft, hannPeriodic } from "@/lib/audio-detection/dsp/fft";
 import { FeatureExtractor } from "@/lib/audio-detection/dsp/features";
 import { FeatureFrontend, type FeatureFrame } from "@/lib/audio-detection/dsp/frontend";
 import type { Onset } from "@/lib/audio-detection/dsp/onset";
@@ -31,8 +37,8 @@ import type { PcmChunkMessage, WorkerInbound, WorkerOutbound } from "./protocol"
 
 const FEATURE_HISTORY = 256;
 const SOLVER_HISTORY = 256;
-const FRAME_TICK_MS = 1000 / 15;
 const SPECTRUM_MS = 100;
+const OFFLINE_BATCH = 256;
 const TELEMETRY_MS = 1000;
 
 let config: DetectorConfig = DEFAULT_DETECTOR_CONFIG;
@@ -60,12 +66,29 @@ let dictionaryWeights: Float32Array | null = null;
 let dictionaryNoiseFloor: Float32Array | null = null;
 let dictionaryNoiseRms: number | null = null;
 let dictionaryNoiseNorm = 0;
+let compiled: CompiledDictionary | null = null;
+let engine: DetectionEngine | null = null;
+let liveProfile: Pick<GuitarProfile, "id" | "strings" | "referenceA4Hz"> | null = null;
+let liveSession: EngineSession | null = null;
+let profileSessionLoaded = false;
+let subscribeSummaries = false;
+let subscribeActivations = false;
+let liveTrace: TraceStore | null = null;
+let offlineStores: Array<{ key: string; store: TraceStore }> = [];
+let activeOfflineId = 0;
+let detailFft: Fft | null = null;
+let detailWindow: Float32Array | null = null;
+let detailFftSize = 0;
+let recording: { maxSamples: number; chunks: Int16Array[]; samples: number; events: DetectorEvent[] } | null = null;
+let pendingSummary: FrameSummary | null = null;
 let reportedBackend: SolverBackendName = "ts";
 let coldNext = true;
 let installTail: Promise<void> = Promise.resolve();
 
 let rawFrames = false;
 let noiseJob: { requestId: number; measurer: NoiseMeasurer } | null = null;
+let noisePcm: Float32Array | null = null;
+let noisePcmLength = 0;
 let segmenter: PluckSegmenter | null = null;
 let calibration: {
   requestId: number;
@@ -98,7 +121,6 @@ let hadFrame = false;
 
 let spectrumOn = false;
 let spectrumMaxHz: number | undefined;
-let lastFrameTick = 0;
 let lastSpectrum = 0;
 let lastTelemetry = 0;
 let framesThisSecond = 0;
@@ -110,6 +132,9 @@ let featurePos = 0;
 const solverMs = new Float64Array(SOLVER_HISTORY);
 let solverCount = 0;
 let solverPos = 0;
+const decodeMs = new Float64Array(SOLVER_HISTORY);
+let decodeCount = 0;
+let decodePos = 0;
 let windowSolves = 0;
 let windowMaxIter = 0;
 let windowBudget = 0;
@@ -129,6 +154,12 @@ function noteFeatureMs(ms: number): void {
   featureMs[featurePos] = ms;
   featurePos = (featurePos + 1) % FEATURE_HISTORY;
   if (featureCount < FEATURE_HISTORY) featureCount += 1;
+}
+
+function noteDecodeMs(ms: number): void {
+  decodeMs[decodePos] = ms;
+  decodePos = (decodePos + 1) % SOLVER_HISTORY;
+  if (decodeCount < SOLVER_HISTORY) decodeCount += 1;
 }
 
 function noteSolver(result: { solveMs: number; status: string }): void {
@@ -225,14 +256,44 @@ function pushPitch(samples: Float32Array, count: number): void {
   });
 }
 
+function resetNoisePcm(): void {
+  noisePcm = null;
+  noisePcmLength = 0;
+}
+
+/** Copies analysis-rate samples. The tap buffer is only valid during the callback. */
+function appendNoisePcm(samples: Float32Array, count: number): void {
+  if (count <= 0) return;
+  const next = noisePcmLength + count;
+  if (!noisePcm || noisePcm.length < next) {
+    const grown = new Float32Array(Math.max(next, (noisePcm?.length ?? 4096) * 2));
+    if (noisePcm && noisePcmLength > 0) grown.set(noisePcm.subarray(0, noisePcmLength));
+    noisePcm = grown;
+  }
+  noisePcm.set(samples.subarray(0, count), noisePcmLength);
+  noisePcmLength = next;
+}
+
+function takeNoisePcm(): Int16Array {
+  const length = noisePcmLength;
+  const buffer = noisePcm;
+  resetNoisePcm();
+  if (!buffer || length <= 0) return new Int16Array(0);
+  return floatToInt16(buffer.subarray(0, length));
+}
+
+function onAnalysisSamples(samples: Float32Array, count: number, first: number): void {
+  lastAnalysisSample = first + count;
+  if (liveTrace) liveTrace.pushSamples(samples, count, first);
+  if (noiseJob) appendNoisePcm(samples, count);
+  if (pitchProbe) pushPitch(samples, count);
+  if (!segmenter) return;
+  if (currentChunkClipped) segmenter.noteSourceClipped(first, count);
+  segmenter.pushSamples(samples, count, first);
+}
+
 function bindSampleTap(active: FeatureFrontend): void {
-  active.setSampleTap((samples, count, first) => {
-    lastAnalysisSample = first + count;
-    if (pitchProbe) pushPitch(samples, count);
-    if (!segmenter) return;
-    if (currentChunkClipped) segmenter.noteSourceClipped(first, count);
-    segmenter.pushSamples(samples, count, first);
-  });
+  active.setSampleTap(onAnalysisSamples);
 }
 
 function clearCompiledMetadata(): void {
@@ -241,6 +302,11 @@ function clearCompiledMetadata(): void {
   dictionaryNoiseFloor = null;
   dictionaryNoiseRms = null;
   dictionaryNoiseNorm = 0;
+  compiled = null;
+  engine = null;
+  liveProfile = null;
+  liveSession = null;
+  profileSessionLoaded = false;
 }
 
 function bindFeatureOutput(active: FeatureFrontend): void {
@@ -282,6 +348,7 @@ async function installSolver(preferred: SolverConfig["backend"]): Promise<{ back
   liveSolver = created.solver;
   reportedBackend = created.backend;
   coldNext = true;
+  engine = null;
   if (frontend) bindFeatureOutput(frontend);
   previous?.dispose();
   return { backend: created.backend, fallbackReason: created.fallbackReason };
@@ -313,6 +380,77 @@ function ensureFrontend(): FeatureFrontend | null {
   return frontend;
 }
 
+function buildLiveEngine(): void {
+  if (!compiled || !liveProfile || !liveSolver || !(sourceRate > 0)) return;
+  engine = new DetectionEngine({
+    dictionary: compiled,
+    profile: liveProfile,
+    config,
+    featureFingerprint: compiled.featureFingerprint,
+    solver: liveSolver,
+    sourceRate,
+    mode: "live",
+    session: liveSession ?? undefined,
+    inputGain,
+    now: () => performance.now(),
+  });
+  engine.setSampleTap(onAnalysisSamples);
+}
+
+function liveSinks(): EngineSinks {
+  return {
+    onEvent(event) {
+      post({ type: "event", event });
+      if (recording) recording.events.push(cloneEvent(event));
+    },
+    onOnset(onset) {
+      handleOnset(onset);
+    },
+    onSummary(summary) {
+      framesThisSecond += 1;
+      lastFrameMs = summary.timeMs;
+      hadFrame = true;
+      noteFeatureMs(summary.timings.featureMs);
+      noteSolver({ solveMs: summary.timings.solverMs, status: summary.solverStatus });
+      noteDecodeMs(summary.timings.decodeMs);
+      pendingSummary = summary;
+    },
+    onFrameData(_frameIndex, h, features, activations, span) {
+      const summary = pendingSummary;
+      pendingSummary = null;
+      if (summary && liveTrace) liveTrace.appendFrame(summary, h, activations, span);
+      if (summary) maybeSpectrum(features, summary.frameIndex, summary.timeMs);
+      if (!summary || (!subscribeSummaries && !subscribeActivations)) return;
+      if (subscribeActivations) {
+        const copy = activations.slice();
+        const buffer = arrayBufferOf(copy);
+        post({ type: "frameSummary", summary, positionActivations: copy }, buffer ? [buffer] : undefined);
+      } else {
+        post({ type: "frameSummary", summary });
+      }
+    },
+  };
+}
+
+function maybeSpectrum(features: Float32Array, frameIndex: number, timeMs: number): void {
+  if (!spectrumOn) return;
+  const now = performance.now();
+  if (now - lastSpectrum < SPECTRUM_MS) return;
+  lastSpectrum = now;
+  const binHz = config.feature.analysisRate / config.feature.fftSize;
+  let count = features.length;
+  if (spectrumMaxHz !== undefined) {
+    const maxBin = Math.floor(spectrumMaxHz / binHz);
+    count = Math.max(0, Math.min(count, maxBin - binLo + 1));
+  }
+  const bins = features.slice(0, count);
+  const binsBuffer = arrayBufferOf(bins);
+  post(
+    { type: "spectrumPeek", frameIndex, timeMs, binLo, binHz, bins },
+    binsBuffer ? [binsBuffer] : undefined,
+  );
+}
+
 function handleFrame(frame: FeatureFrame): void {
   framesThisSecond += 1;
   lastFrameMs = frame.timeMs;
@@ -324,39 +462,7 @@ function handleFrame(frame: FeatureFrame): void {
     coldNext = false;
     noteSolver(liveSolver.solve(solverParams(config.solver), warm));
   }
-  const now = performance.now();
-  if (now - lastFrameTick >= FRAME_TICK_MS) {
-    lastFrameTick = now;
-    post({
-      type: "frameTick",
-      frameIndex: frame.frameIndex,
-      timeMs: frame.timeMs,
-      rms: frame.rms,
-      peak: frame.peak,
-      gapBefore: frame.gapBefore,
-    });
-  }
-  if (!spectrumOn || now - lastSpectrum < SPECTRUM_MS) return;
-  lastSpectrum = now;
-  const binHz = config.feature.analysisRate / config.feature.fftSize;
-  let count = frame.features.length;
-  if (spectrumMaxHz !== undefined) {
-    const maxBin = Math.floor(spectrumMaxHz / binHz);
-    count = Math.max(0, Math.min(count, maxBin - binLo + 1));
-  }
-  const bins = frame.features.slice(0, count);
-  const binsBuffer = arrayBufferOf(bins);
-  post(
-    {
-      type: "spectrumPeek",
-      frameIndex: frame.frameIndex,
-      timeMs: frame.timeMs,
-      binLo,
-      binHz,
-      bins,
-    },
-    binsBuffer ? [binsBuffer] : undefined,
-  );
+  maybeSpectrum(frame.features, frame.frameIndex, frame.timeMs);
 }
 
 function handleOnset(onset: Onset & { timeMs: number }): void {
@@ -384,7 +490,8 @@ function recycle(chunk: PcmChunkMessage): void {
 function publishTelemetry(): void {
   const now = performance.now();
   const elapsed = Math.max(1, now - lastTelemetry);
-  const stats = frontend?.stats() ?? { framesOut: 0, framesDropped: 0, gaps: 0 };
+  const statsSource = engine && !noiseJob && !segmenter ? engine : frontend;
+  const stats = statsSource?.stats() ?? { framesOut: 0, framesDropped: 0, gaps: 0 };
   post({
     type: "telemetry",
     framesPerSec: (framesThisSecond * 1000) / elapsed,
@@ -393,6 +500,10 @@ function publishTelemetry(): void {
     queueDepth: maxPending,
     featureMsP50: percentileOf(featureMs, featureCount, 0.5),
     featureMsP95: percentileOf(featureMs, featureCount, 0.95),
+    featureMsP99: percentileOf(featureMs, featureCount, 0.99),
+    decodeMsP50: percentileOf(decodeMs, decodeCount, 0.5),
+    decodeMsP95: percentileOf(decodeMs, decodeCount, 0.95),
+    decodeMsP99: percentileOf(decodeMs, decodeCount, 0.99),
     lagMs: hadFrame ? Math.max(0, newestSourceMs - lastFrameMs) : 0,
     chunkAllocs: lastAllocs,
     solverMsP50: percentileOf(solverMs, solverCount, 0.5),
@@ -422,29 +533,33 @@ function drain(): void {
   scheduled = false;
   if (pending.length > maxPending) maxPending = pending.length;
   const batch = pending.splice(0, pending.length);
-  const active = live ? ensureFrontend() : null;
+  const liveEngine = engine && !noiseJob && !segmenter ? engine : null;
+  const active = liveEngine ? null : live ? ensureFrontend() : null;
+  const sinks = liveEngine ? liveSinks() : null;
   for (const chunk of batch) {
     try {
-      if (active && chunk.data) {
+      if (chunk.data && (liveEngine || active)) {
         lastAllocs = chunk.allocs;
         const endFrame = chunk.ctxFrameAtStart + chunk.data.length;
         newestSourceMs = (endFrame / sourceRate) * 1000;
         currentChunkClipped = chunk.clipped;
-        active.pushChunk(
-          {
-            data: chunk.data,
-            startSample: chunk.startSample,
-            ctxFrameAtStart: chunk.ctxFrameAtStart,
-            gap: chunk.gap,
-          },
-          handleFrame,
-          (onset) => {
+        const pcm = {
+          data: chunk.data,
+          startSample: chunk.startSample,
+          ctxFrameAtStart: chunk.ctxFrameAtStart,
+          gap: chunk.gap,
+        };
+        if (recording && chunk.data) appendRecording(chunk.data);
+        if (liveEngine && sinks) {
+          liveEngine.pushChunk(pcm, sinks);
+        } else if (active) {
+          active.pushChunk(pcm, handleFrame, (onset) => {
             handleOnset(onset);
             segmenter?.pushOnset(onset);
-          },
-        );
-        const captured = segmenter?.poll() ?? null;
-        if (captured) void completeCalibration(captured);
+          });
+          const captured = segmenter?.poll() ?? null;
+          if (captured) void completeCalibration(captured);
+        }
       }
     } catch (err) {
       fail("drain", err);
@@ -452,7 +567,13 @@ function drain(): void {
       recycle(chunk);
     }
   }
-  if (active) {
+  if (liveEngine && sinks) {
+    try {
+      liveEngine.flush(sinks);
+    } catch (err) {
+      fail("drain", err);
+    }
+  } else if (active) {
     try {
       active.enforceLag();
       active.flushFrames(handleFrame);
@@ -500,6 +621,8 @@ function requireInit(stage: string, requestId?: number): boolean {
 function resetSolverWindow(): void {
   solverCount = 0;
   solverPos = 0;
+  decodeCount = 0;
+  decodePos = 0;
   windowSolves = 0;
   windowMaxIter = 0;
   windowBudget = 0;
@@ -600,7 +723,13 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       frontend = null;
       frontendKey = "";
       port.onmessage = onCaptureMessage;
-      if (live) ensureFrontend();
+      if (engine) {
+        engine.setSourceRate(sourceRate);
+        engine.setInputGain(inputGain);
+      } else if (compiled && liveProfile && sourceRate > 0) {
+        buildLiveEngine();
+      }
+      if (live && !engine) ensureFrontend();
       return;
     }
     case "detachCapture": {
@@ -608,31 +737,22 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       detachCapture();
       return;
     }
+    case "setInputGain": {
+      if (!requireInit("setInputGain")) return;
+      if (!Number.isFinite(msg.inputGain) || msg.inputGain <= 0) {
+        fail("setInputGain", new Error("inputGain must be a positive finite number."));
+        return;
+      }
+      if (msg.inputGain === inputGain) return;
+      inputGain = msg.inputGain;
+      frontend = null;
+      frontendKey = "";
+      engine?.setInputGain(inputGain);
+      return;
+    }
     case "setConfig": {
       if (!requireInit("setConfig")) return;
-      const previousBackend = config.solver.backend;
-      const previousGrid = featureGridKey();
-      config = mergeDetectorConfig(config, msg.config);
-      binLo = featureBinRange(config.feature).binLo;
-      const backendChanged = config.solver.backend !== previousBackend;
-      const gridChanged = featureGridKey() !== previousGrid;
-      if (dictionaryColumns && (backendChanged || gridChanged)) {
-        if (dictionaryKind === "compiled" && gridChanged) {
-          fail("setConfig", new Error("Compiled dictionary does not match the feature grid."));
-        } else {
-          void enqueueInstall(async () => {
-            if (dictionaryKind === "synthetic" && dictionaryGridKey !== featureGridKey()) {
-              dictionaryColumns = synthHarmonicDictionary(dictionaryK, featureGrid());
-              dictionaryGridKey = featureGridKey();
-            }
-            const installed = await installSolver(config.solver.backend);
-            applyLiveExtractor();
-            reportFallback(installed.backend, installed.fallbackReason);
-            publishTelemetry();
-          }).catch((err) => fail("setConfig", err));
-        }
-      }
-      if (live) ensureFrontend();
+      void enqueueInstall(() => applyRuntimeConfig(msg.config)).catch((err) => fail("setConfig", err));
       return;
     }
     case "startLive": {
@@ -649,22 +769,36 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       framesThisSecond = 0;
       maxPending = pending.length;
       lastTelemetry = performance.now();
-      lastFrameTick = 0;
       lastSpectrum = 0;
-      coldNext = true;
-      liveSolver?.reset();
-      ensureFrontend();
+      if (compiled && liveProfile && !engine && sourceRate > 0) buildLiveEngine();
+      ensureLiveTrace(true);
+      if (engine) {
+        engine.reset();
+        engine.setSampleTap(onAnalysisSamples);
+      } else {
+        coldNext = true;
+        liveSolver?.reset();
+        ensureFrontend();
+      }
       return;
     }
     case "stopLive": {
       if (!requireInit("stopLive")) return;
       live = false;
+      if (engine) {
+        try {
+          engine.finish(liveSinks());
+        } catch (err) {
+          fail("stopLive", err);
+        }
+      }
       frontend = null;
       frontendKey = "";
       if (noiseJob) {
         const requestId = noiseJob.requestId;
         noiseJob = null;
         rawFrames = false;
+        resetNoisePcm();
         fail("measureNoise", new Error("Live capture stopped."), requestId);
       }
       if (calibration) {
@@ -689,7 +823,31 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
     }
     case "analyzeOffline": {
       if (!requireInit("analyzeOffline")) return;
-      analyzeOffline(msg.requestId, msg.pcm, msg.sampleRate);
+      analyzeOffline(msg.requestId, msg.pcm, msg.sampleRate, {
+        traceKey: msg.traceKey,
+        configOverride: msg.configOverride,
+        backend: msg.backend,
+      });
+      return;
+    }
+    case "getFrame": {
+      if (!requireInit("getFrame", msg.requestId)) return;
+      postFrameDetail(msg.requestId, msg.source, msg.frameIndex, msg.topN ?? 6);
+      return;
+    }
+    case "getTraceRange": {
+      if (!requireInit("getTraceRange", msg.requestId)) return;
+      postTraceRange(msg.requestId, msg.source, msg.from, msg.to);
+      return;
+    }
+    case "startRecording": {
+      if (!requireInit("startRecording")) return;
+      startRecording(msg.maxSec);
+      return;
+    }
+    case "stopRecording": {
+      if (!requireInit("stopRecording", msg.requestId)) return;
+      finishRecording(msg.requestId, false);
       return;
     }
     case "loadSyntheticDictionary": {
@@ -715,6 +873,7 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       const range = featureBinRange(config.feature);
       rawFrames = true;
       if (frontend) applyExtractorState(frontend);
+      resetNoisePcm();
       noiseJob = {
         requestId: msg.requestId,
         measurer: new NoiseMeasurer(range.F, msg.durationMs, config.feature.hop, config.feature.analysisRate),
@@ -772,6 +931,22 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       void enqueueInstall(() => loadCompiled(msg)).catch((err) => fail("loadDictionary", err, msg.requestId));
       return;
     }
+    case "loadProfileSession": {
+      if (!requireInit("loadProfileSession", msg.requestId)) return;
+      void enqueueInstall(() => loadProfileSession(msg)).catch((err) => fail("loadProfileSession", err, msg.requestId));
+      return;
+    }
+    case "resetTracker": {
+      if (!requireInit("resetTracker")) return;
+      engine?.reset();
+      return;
+    }
+    case "subscribeFrames": {
+      if (!requireInit("subscribeFrames")) return;
+      subscribeSummaries = msg.summaries;
+      subscribeActivations = msg.positionActivations;
+      return;
+    }
     default:
       return;
   }
@@ -800,10 +975,19 @@ function finishNoise(): void {
   noiseJob = null;
   rawFrames = false;
   const result = job.measurer.result();
+  const pcm = takeNoisePcm();
   applyLiveExtractor();
   post(
-    { type: "noise", requestId: job.requestId, spectrum: result.spectrum, rms: result.rms, frames: result.frames, n: result.n },
-    transferable([result.spectrum, result.frames]),
+    {
+      type: "noise",
+      requestId: job.requestId,
+      spectrum: result.spectrum,
+      rms: result.rms,
+      frames: result.frames,
+      n: result.n,
+      pcm,
+    },
+    transferable([result.spectrum, result.frames, pcm]),
   );
 }
 
@@ -922,6 +1106,7 @@ async function loadCompiled(msg: Extract<WorkerInbound, { type: "loadDictionary"
   }
   if (dictionary.weights && dictionary.weights.length !== range.F) throw new Error("dictionary weights length must be F");
   dictionaryKind = "compiled";
+  compiled = dictionary;
   dictionaryColumns = dictionary.columns;
   dictionaryK = dictionary.K;
   dictionaryGridKey = featureGridKey();
@@ -930,13 +1115,270 @@ async function loadCompiled(msg: Extract<WorkerInbound, { type: "loadDictionary"
   dictionaryNoiseRms = dictionary.noiseRms;
   dictionaryNoiseNorm = dictionary.noiseNorm;
   const installed = await installSolver(config.solver.backend);
-  applyLiveExtractor();
+  if (profileSessionLoaded && liveProfile) buildLiveEngine();
+  else applyLiveExtractor();
   post({ type: "dictionaryLoaded", requestId: msg.requestId, K: dictionary.K, backend: installed.backend });
   reportFallback(installed.backend, installed.fallbackReason);
   publishTelemetry();
 }
 
-function analyzeOffline(requestId: number, pcm: Float32Array, sampleRate: number): void {
+function analyzeOffline(
+  requestId: number,
+  pcm: Float32Array,
+  sampleRate: number,
+  extra?: { traceKey?: string; configOverride?: DeepPartial<DetectorConfig>; backend?: SolverBackendName },
+): void {
+  activeOfflineId = requestId;
+  void runOffline(requestId, pcm, sampleRate, extra).catch((err) => {
+    if (activeOfflineId === requestId) fail("analyzeOffline", err, requestId);
+  });
+}
+
+function ensureLiveTrace(reset: boolean): void {
+  if (!compiled) return;
+  const hop = config.feature.hop;
+  const fftSize = config.feature.fftSize;
+  const P = compiled.positionKeys.length;
+  const mismatch =
+    !liveTrace || liveTrace.K !== compiled.K || liveTrace.P !== P || liveTrace.hop !== hop || liveTrace.fftSize !== fftSize;
+  if (mismatch) {
+    liveTrace = new TraceStore({
+      K: compiled.K,
+      P,
+      capacityFrames: 600,
+      fftSize,
+      hop,
+      keepAnalysisSamples: true,
+      ring: true,
+    });
+  } else if (reset && liveTrace) {
+    liveTrace.reset();
+  }
+  liveTrace?.setColumnMap(compiled.columnMap);
+}
+
+function rememberOffline(key: string, store: TraceStore): void {
+  offlineStores = offlineStores.filter((item) => item.key !== key);
+  offlineStores.push({ key, store });
+  while (offlineStores.length > 2) offlineStores.shift();
+}
+
+function resolveTrace(source: "live" | { traceKey: string }): TraceStore | null {
+  if (source === "live") return liveTrace;
+  return offlineStores.find((item) => item.key === source.traceKey)?.store ?? null;
+}
+
+function detailTools(): { extractor: FeatureExtractor; fft: Fft; window: Float32Array } {
+  const extractor = new FeatureExtractor(config.feature);
+  extractor.setNoiseFloor(sessionSpectrum());
+  extractor.setWeights(dictionaryWeights);
+  if (!detailFft || detailFftSize !== config.feature.fftSize || !detailWindow) {
+    detailFft = new Fft(config.feature.fftSize);
+    detailWindow = hannPeriodic(config.feature.fftSize);
+    detailFftSize = config.feature.fftSize;
+  }
+  return { extractor, fft: detailFft, window: detailWindow };
+}
+
+function postFrameDetail(
+  requestId: number,
+  source: "live" | { traceKey: string },
+  frameIndex: number,
+  topN: number,
+): void {
+  const store = resolveTrace(source);
+  if (!store || !store.has(frameIndex) || !dictionaryColumns || !compiled) {
+    fail("getFrame", new Error("frame is not in the trace"), requestId);
+    return;
+  }
+  const tools = detailTools();
+  const detail = store.frameDetail(frameIndex, tools.extractor, tools.fft, tools.window, dictionaryColumns, compiled.F, topN);
+  post(
+    {
+      type: "frameDetail",
+      requestId,
+      frameIndex,
+      observed: detail.observed,
+      reconstructed: detail.reconstructed,
+      residual: detail.residual,
+      h: detail.h,
+      contributions: detail.contributions,
+      weightedObjective: detail.weightedObjective,
+      binLo: featureBinRange(config.feature).binLo,
+      binHz: config.feature.analysisRate / config.feature.fftSize,
+    },
+    transferable([detail.observed, detail.reconstructed, detail.residual, detail.h, ...detail.contributions.map((item) => item.values)]),
+  );
+}
+
+function postTraceRange(requestId: number, source: "live" | { traceKey: string }, from: number, to: number): void {
+  const store = resolveTrace(source);
+  if (!store) {
+    fail("getTraceRange", new Error("trace is not loaded"), requestId);
+    return;
+  }
+  const range = store.range(from, to);
+  post(
+    { type: "traceRange", requestId, summaries: range.summaries, activations: range.activations, positionActivations: range.positionActivations },
+    transferable([range.activations, range.positionActivations]),
+  );
+}
+
+function startRecording(maxSec: number): void {
+  const seconds = Number.isFinite(maxSec) && maxSec > 0 ? Math.min(maxSec, 300) : 300;
+  recording = {
+    maxSamples: Math.max(1, Math.floor(seconds * Math.max(sourceRate, 1))),
+    chunks: [],
+    samples: 0,
+    events: [],
+  };
+}
+
+function appendRecording(data: Float32Array): void {
+  const take = recording;
+  if (!take) return;
+  const room = take.maxSamples - take.samples;
+  if (room <= 0) {
+    finishRecording(0, true);
+    return;
+  }
+  const count = Math.min(room, data.length);
+  take.chunks.push(floatToInt16(data.subarray(0, count)));
+  take.samples += count;
+  if (take.samples >= take.maxSamples) finishRecording(0, true);
+}
+
+function finishRecording(requestId: number, limit: boolean): void {
+  const take = recording;
+  recording = null;
+  if (!take) {
+    post({
+      type: "recording",
+      requestId,
+      pcm: new Int16Array(0),
+      sampleRate: sourceRate,
+      durationMs: 0,
+      liveEvents: [],
+    });
+    return;
+  }
+  let length = 0;
+  for (const chunk of take.chunks) length += chunk.length;
+  const pcm = new Int16Array(length);
+  let offset = 0;
+  for (const chunk of take.chunks) {
+    pcm.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const durationMs = sourceRate > 0 ? (pcm.length / sourceRate) * 1000 : 0;
+  post(
+    { type: "recording", requestId, pcm, sampleRate: sourceRate, durationMs, liveEvents: take.events },
+    transferable([pcm]),
+  );
+  if (limit) post({ type: "recordingLimit" });
+}
+
+function cloneEvent(event: DetectorEvent): DetectorEvent {
+  return structuredClone(event);
+}
+
+function estimateOfflineFrames(pcmLength: number, sampleRate: number, hop: number, analysisRate: number): number {
+  if (!(sampleRate > 0) || !(hop > 0)) return 1;
+  return Math.max(1, Math.ceil((pcmLength * analysisRate) / sampleRate / hop) + 4);
+}
+
+async function applyRuntimeConfig(partial: DeepPartial<DetectorConfig>): Promise<void> {
+  const previous = config;
+  const next = mergeDetectorConfig(previous, partial);
+  const featureChanged = canonicalFeatureJson(next.feature) !== canonicalFeatureJson(previous.feature);
+  if (compiled && featureChanged) {
+    const nextFingerprint = await featureFingerprint(next.feature);
+    if (nextFingerprint !== compiled.featureFingerprint) {
+      const runtime = mergeDetectorConfig(previous, {
+        solver: partial.solver,
+        decoder: partial.decoder,
+        tracker: partial.tracker,
+      });
+      config = runtime;
+      binLo = featureBinRange(config.feature).binLo;
+      engine?.setRuntimeConfig({ solver: runtime.solver, decoder: runtime.decoder, tracker: runtime.tracker });
+      if (runtime.solver.backend !== previous.solver.backend && dictionaryColumns) await reinstallSolver();
+      fail("config", new Error("feature change requires rebuild"));
+      return;
+    }
+  }
+  const previousBackend = previous.solver.backend;
+  const previousHop = previous.feature.hop;
+  const previousGrid = featureGridKey();
+  config = next;
+  binLo = featureBinRange(config.feature).binLo;
+  const hopChanged = next.feature.hop !== previousHop;
+  const backendChanged = next.solver.backend !== previousBackend;
+  const gridChanged = featureGridKey() !== previousGrid;
+  engine?.setRuntimeConfig({ solver: next.solver, decoder: next.decoder, tracker: next.tracker });
+  if (hopChanged) {
+    frontend = null;
+    frontendKey = "";
+    engine?.setHop(next.feature.hop);
+  }
+  if (dictionaryColumns && (backendChanged || (dictionaryKind === "synthetic" && gridChanged))) {
+    await reinstallSolver();
+  }
+  if (live && !engine) ensureFrontend();
+}
+
+async function reinstallSolver(): Promise<void> {
+  if (!dictionaryColumns) return;
+  if (dictionaryKind === "synthetic" && dictionaryGridKey !== featureGridKey()) {
+    dictionaryColumns = synthHarmonicDictionary(dictionaryK, featureGrid());
+    dictionaryGridKey = featureGridKey();
+  }
+  const installed = await installSolver(config.solver.backend);
+  if (compiled && liveProfile && profileSessionLoaded) buildLiveEngine();
+  else applyLiveExtractor();
+  reportFallback(installed.backend, installed.fallbackReason);
+  publishTelemetry();
+}
+
+async function loadProfileSession(msg: Extract<WorkerInbound, { type: "loadProfileSession" }>): Promise<void> {
+  if (!compiled || !liveSolver) throw new Error("load a dictionary before the profile session");
+  const fingerprint = await featureFingerprint(config.feature);
+  if (fingerprint !== compiled.featureFingerprint) {
+    throw new Error("feature fingerprint does not match the dictionary");
+  }
+  liveProfile = {
+    id: msg.profile.id,
+    strings: msg.profile.strings,
+    referenceA4Hz: msg.profile.referenceA4Hz,
+  };
+  liveSession = msg.session;
+  profileSessionLoaded = true;
+  buildLiveEngine();
+  post({
+    type: "engineReady",
+    requestId: msg.requestId,
+    P: compiled.positionKeys.length,
+    K: compiled.K,
+    positionKeys: compiled.positionKeys,
+  });
+}
+
+async function runOffline(
+  requestId: number,
+  pcm: Float32Array,
+  sampleRate: number,
+  extra?: { traceKey?: string; configOverride?: DeepPartial<DetectorConfig>; backend?: SolverBackendName },
+): Promise<void> {
+  if (activeOfflineId !== requestId) return;
+  if (profileSessionLoaded) {
+    if (!compiled || !liveProfile) throw new Error("load a profile before offline analysis");
+    await analyzeWithEngine(requestId, pcm, sampleRate, extra);
+    return;
+  }
+  analyzeWithFrontend(requestId, pcm, sampleRate);
+}
+
+function analyzeWithFrontend(requestId: number, pcm: Float32Array, sampleRate: number): void {
   const started = performance.now();
   const offline = new FeatureFrontend({
     feature: config.feature,
@@ -949,6 +1391,7 @@ function analyzeOffline(requestId: number, pcm: Float32Array, sampleRate: number
   let nextMark = 0.05;
   const slice = 1024;
   for (let offset = 0; offset < total; offset += slice) {
+    if (activeOfflineId !== requestId) return;
     const end = Math.min(total, offset + slice);
     offline.pushChunk(
       {
@@ -967,12 +1410,112 @@ function analyzeOffline(requestId: number, pcm: Float32Array, sampleRate: number
       nextMark += 0.05;
     }
   }
-  post({
-    type: "offlineDone",
-    requestId,
-    frames,
-    durationMs: performance.now() - started,
+  if (activeOfflineId !== requestId) return;
+  post({ type: "offlineDone", requestId, frames, durationMs: performance.now() - started });
+}
+
+async function analyzeWithEngine(
+  requestId: number,
+  pcm: Float32Array,
+  sampleRate: number,
+  extra?: { traceKey?: string; configOverride?: DeepPartial<DetectorConfig>; backend?: SolverBackendName },
+): Promise<void> {
+  if (!compiled || !liveProfile) throw new Error("load a profile before offline analysis");
+  if (activeOfflineId !== requestId) return;
+  const runConfig = extra?.configOverride ? mergeDetectorConfig(config, extra.configOverride) : config;
+  const started = performance.now();
+  const created = await createBestSolver({
+    wasmBaseUrl,
+    preferred: extra?.backend ?? runConfig.solver.backend,
+    F: compiled.F,
+    K: compiled.K,
   });
+  if (activeOfflineId !== requestId) {
+    created.solver.dispose();
+    return;
+  }
+  const trace = extra?.traceKey
+    ? new TraceStore({
+        K: compiled.K,
+        P: compiled.positionKeys.length,
+        capacityFrames: estimateOfflineFrames(pcm.length, sampleRate, runConfig.feature.hop, runConfig.feature.analysisRate),
+        fftSize: runConfig.feature.fftSize,
+        hop: runConfig.feature.hop,
+        keepAnalysisSamples: true,
+        ring: false,
+      })
+    : null;
+  if (trace && extra?.traceKey) {
+    trace.setColumnMap(compiled.columnMap);
+    rememberOffline(extra.traceKey, trace);
+  }
+  try {
+    const offline = new DetectionEngine({
+      dictionary: compiled,
+      profile: liveProfile,
+      config: runConfig,
+      featureFingerprint: compiled.featureFingerprint,
+      solver: created.solver,
+      sourceRate: sampleRate,
+      mode: "offline",
+      session: liveSession ?? undefined,
+      now: () => 0,
+    });
+    if (trace) offline.setSampleTap((samples, count, first) => trace.pushSamples(samples, count, first));
+    let summaries: FrameSummary[] = [];
+    let events: DetectorEvent[] = [];
+    let frames = 0;
+    let pending: FrameSummary | null = null;
+    const stale = (): boolean => activeOfflineId !== requestId;
+    const flush = (): void => {
+      if (stale() || (summaries.length === 0 && events.length === 0)) return;
+      post({ type: "offlineBatch", requestId, summaries, events });
+      summaries = [];
+      events = [];
+    };
+    const sinks: EngineSinks = {
+      onEvent(event) {
+        events.push(event);
+      },
+      onSummary(summary) {
+        pending = summary;
+        summaries.push(summary);
+        frames += 1;
+        if (summaries.length >= OFFLINE_BATCH) flush();
+      },
+      onFrameData(_index, h, _features, activations, span) {
+        if (!trace || !pending) return;
+        trace.appendFrame(pending, h, activations, span);
+        pending = null;
+      },
+    };
+    const total = pcm.length;
+    let nextMark = 0.05;
+    const slice = 1024;
+    for (let offset = 0; offset < total; offset += slice) {
+      if (stale()) return;
+      const end = Math.min(total, offset + slice);
+      offline.pushChunk(
+        {
+          data: pcm.subarray(offset, end),
+          startSample: offset,
+          ctxFrameAtStart: offset,
+          gap: false,
+        },
+        sinks,
+      );
+      while (nextMark <= 1 && end / Math.max(total, 1) + 1e-12 >= nextMark) {
+        if (!stale()) post({ type: "offlineProgress", requestId, done: end, total });
+        nextMark += 0.05;
+      }
+    }
+    if (stale()) return;
+    offline.flush(sinks);
+    flush();
+    post({ type: "offlineDone", requestId, frames, durationMs: performance.now() - started });
+  } finally {
+    created.solver.dispose();
+  }
 }
 
 self.onmessage = (ev: MessageEvent<WorkerInbound>) => {

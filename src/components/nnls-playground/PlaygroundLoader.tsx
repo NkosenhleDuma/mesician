@@ -2,8 +2,8 @@
 
 import dynamic from "next/dynamic";
 
-const SmokePanel = dynamic(
-  () => import("@/components/nnls-playground/SmokePanel").then((m) => m.SmokePanel),
+const PlaygroundShell = dynamic(
+  () => import("@/components/nnls-playground/PlaygroundShell").then((m) => m.PlaygroundShell),
   {
     ssr: false,
     loading: () => (
@@ -17,5 +17,5 @@ const SmokePanel = dynamic(
 );
 
 export function PlaygroundLoader() {
-  return <SmokePanel />;
+  return <PlaygroundShell />;
 }

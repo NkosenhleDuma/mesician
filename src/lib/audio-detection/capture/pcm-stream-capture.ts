@@ -49,7 +49,7 @@ export class PcmStreamCapture {
     return this.ctx.sampleRate;
   }
 
-  async connect(stream: MediaStream, opts: { channel: ChannelSelect; workerPort: MessagePort }): Promise<void> {
+  async connect(stream: MediaStream, opts: { channel: ChannelSelect; workerPort?: MessagePort }): Promise<void> {
     await PcmStreamCapture.ensureModule(this.ctx);
     this.disconnect();
 
@@ -65,7 +65,7 @@ export class PcmStreamCapture {
       if (reading) this.onMeter?.(reading);
     };
     node.port.postMessage({ type: "config", channelIndex: opts.channel });
-    node.port.postMessage({ type: "attachPort" }, [opts.workerPort]);
+    if (opts.workerPort) node.port.postMessage({ type: "attachPort" }, [opts.workerPort]);
 
     const source = this.ctx.createMediaStreamSource(stream);
     source.connect(node);

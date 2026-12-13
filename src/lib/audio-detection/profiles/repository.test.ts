@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_DETECTOR_CONFIG } from "@/lib/audio-detection/shared/config";
 import { defaultProfileStrings } from "@/lib/audio-detection/shared/tuning";
 import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
 import { openDetectorDb, resetDetectorDbCache, StorageError } from "./db";
@@ -179,6 +180,8 @@ describe("profile repository", () => {
     expect(copiedNoise?.pluckId).toBe("noise");
     expect(await profiles.latestSession(copy.id)).toBeUndefined();
     expect(await profiles.latestSession(profile.id)).toMatchObject({ id: "session-1" });
+    expect(await profiles.getSession("session-1")).toMatchObject({ profileId: profile.id });
+    expect(await profiles.getSession("missing")).toBeUndefined();
 
     const copiedDict = await profiles.getDictionaryById(copy.dictionaryId ?? "");
     expect(copiedDict?.profileId).toBe(copy.id);
@@ -271,6 +274,63 @@ describe("profile repository", () => {
     expect(kept?.profileId).toBeUndefined();
     expect(await profiles.listTraces()).toHaveLength(1);
     expect(await profiles.listTraces(profile.id)).toEqual([]);
+  });
+
+  it("round-trips a trace with typed arrays and typed events", async () => {
+    const profiles = await repo();
+    const trace: TraceRecord = {
+      id: "trace-typed",
+      name: "take",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      source: "live",
+      sourceSampleRate: 48000,
+      pcm: Int16Array.from([1, -2, 3]),
+      durationMs: 10,
+      config: DEFAULT_DETECTOR_CONFIG,
+      backend: "ts",
+      frames: 1,
+      K: 2,
+      activations: Float32Array.from([0.25, 0.5]),
+      summaries: [
+        {
+          frameIndex: 4,
+          timeMs: 12,
+          gapBefore: false,
+          rms: 0.2,
+          solverStatus: "ok",
+          iterations: 3,
+          converged: true,
+          kkt: 0,
+          objective: 1,
+          relativeResidual: 0.1,
+          gated: false,
+          positions: [],
+          pitches: [],
+          timings: { featureMs: 1, solverMs: 1, decodeMs: 1 },
+        },
+      ],
+      events: [
+        {
+          type: "note_on",
+          note: {
+            id: "n",
+            pitchMidi: 40,
+            startMs: 12,
+            source: "nnls",
+            positionStatus: "unverified",
+            emittedAtMs: 1,
+          },
+        },
+      ],
+      liveEvents: [],
+    };
+    await profiles.saveTrace(trace);
+    const loaded = await profiles.getTrace("trace-typed");
+    expect(Array.from(loaded?.pcm ?? [])).toEqual([1, -2, 3]);
+    expect(Array.from(loaded?.activations ?? [])).toEqual([0.25, 0.5]);
+    expect(loaded?.summaries?.[0]?.frameIndex).toBe(4);
+    expect(loaded?.events[0]?.type).toBe("note_on");
+    expect(loaded?.liveEvents).toEqual([]);
   });
 
   it("clears audio ids and reports the freed bytes", async () => {

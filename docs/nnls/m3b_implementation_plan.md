@@ -1,6 +1,6 @@
 # M3B — NNLS Playground: Live and Offline Inspection, Traces and Export
 
-Status: Not started
+Status: Desktop path implemented. Android and iRig checks are still open.
 Last updated: 2026-12-13
 Links: [README](README.md) · [Requirements draft](requirements_draft.md) §7–§8 · Previous: [M3A](m3a_implementation_plan.md), [M2B](m2b_implementation_plan.md) · Next: [M4](m4_implementation_plan.md)
 
@@ -28,7 +28,7 @@ Replace the temporary smoke panel on `/dev/detector/nnls` with a full **develope
 
 ## 3. Context: current code
 
-- The route `/dev/detector/nnls` exists (gated by M0's flag and session check) and currently renders `PlaygroundLoader` → `SmokePanel` (M1A). **`SmokePanel` is deleted at the end of this phase.**
+- The route `/dev/detector/nnls` exists (gated by M0's flag and session check) and renders `PlaygroundLoader` → `PlaygroundShell`. `SmokePanel` has been removed.
 - **Styling:** Tailwind 4, dark zinc and emerald (see the M2B components). Canvas drawing for anything updated at frame rate.
 - **Rule:** never update React state at frame rate. Frame data goes into ref-held ring stores, and canvases redraw at about 12 fps.
 - **Available data per live frame** (when subscribed): `FrameSummary` (with `positions`, `pitches`, `timings`, `kkt`, `gated`) plus `positionActivations` (P floats). Events arrive through the `event` messages.
@@ -329,10 +329,12 @@ export function buildWav(trace, range): Blob;         // encodeWavInt16 of sourc
 
 ## 9. Findings log (fill in)
 
-- Android: heatmap draw ms / total UI ms / dropped frames while the UI is active:
-- Offline analysis speed (desktop / Android) for a 3-minute WAV:
-- Replay sync observation:
-- `ts` vs `wasm-simd` comparison numbers:
+Desktop checks on 2026-12-13: `npm run lint`, `npx tsc --noEmit`, `npm run test` (280 tests), and `npm run build` passed. The reproducibility test repeats a synthetic `ts` export byte for byte. The signed-in playground was not exercised: `/dev/detector/nnls` redirects to `/login`, and signup failed because local Postgres rejected the `mesician` user (`28P01`). Android, iRig, replay sync, and a 3-minute WAV timing were not run.
+
+- Android: heatmap draw ms / total UI ms / dropped frames while the UI is active: not measured
+- Offline analysis speed (desktop / Android) for a 3-minute WAV: not measured
+- Replay sync observation: not measured
+- `ts` vs `wasm-simd` comparison numbers: not measured in the playground. The M3A end-to-end check still reports matching singles on both solvers.
 
 ## 10. Risks and gotchas
 

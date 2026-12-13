@@ -1,8 +1,9 @@
 import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
+import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
-import type { CompiledDictionary, PluckQuality, PluckVerdict } from "@/lib/audio-detection/profiles/schema";
+import type { CellKey, CompiledDictionary, PluckQuality, PluckVerdict } from "@/lib/audio-detection/profiles/schema";
 import type { CalibrationConfig, DeepPartial, DetectorConfig, FeatureConfig } from "@/lib/audio-detection/shared/config";
-import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
+import type { GuitarProfile, Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
 import type { WorkerInbound, WorkerOutbound } from "./protocol";
 
 const DEFAULT_INIT_TIMEOUT_MS = 15_000;
@@ -16,11 +17,26 @@ function arrayBufferOf(view: ArrayBufferView): ArrayBuffer {
 type OutType = WorkerOutbound["type"];
 type Handler = (msg: WorkerOutbound) => void;
 
+export type OfflineAnalysisResult = {
+  frames: number;
+  durationMs: number;
+  events: DetectorEvent[];
+  summaries: FrameSummary[];
+};
+
 type OfflineJob = {
   requestId: number;
-  resolve: (result: { frames: number; durationMs: number }) => void;
+  resolve: (result: OfflineAnalysisResult) => void;
   reject: (err: Error) => void;
   onProgress?: (done: number, total: number) => void;
+  events: DetectorEvent[];
+  summaries: FrameSummary[];
+};
+
+type EngineJob = {
+  requestId: number;
+  resolve: (result: { P: number; K: number; positionKeys: CellKey[] }) => void;
+  reject: (err: Error) => void;
 };
 
 type DictionaryJob = {
@@ -35,7 +51,13 @@ type BenchmarkJob = {
   reject: (err: Error) => void;
 };
 
-type NoiseResult = { spectrum: Float32Array; rms: number; frames: Float32Array; n: number };
+export type NoiseResult = {
+  spectrum: Float32Array;
+  rms: number;
+  frames: Float32Array;
+  n: number;
+  pcm: Int16Array;
+};
 
 type NoiseJob = {
   requestId: number;
@@ -87,6 +109,28 @@ type BuildJob = {
   onProgress?: (done: number, total: number) => void;
 };
 
+export type FrameDetailMessage = Extract<WorkerOutbound, { type: "frameDetail" }>;
+export type TraceRangeMessage = Extract<WorkerOutbound, { type: "traceRange" }>;
+export type RecordingMessage = Extract<WorkerOutbound, { type: "recording" }>;
+
+type DetailJob = {
+  requestId: number;
+  resolve: (result: FrameDetailMessage) => void;
+  reject: (err: Error) => void;
+};
+
+type RangeJob = {
+  requestId: number;
+  resolve: (result: TraceRangeMessage) => void;
+  reject: (err: Error) => void;
+};
+
+type RecordingJob = {
+  requestId: number;
+  resolve: (result: RecordingMessage) => void;
+  reject: (err: Error) => void;
+};
+
 function transfersOf(views: Array<ArrayBufferView | null | undefined>): Transferable[] {
   const seen = new Set<ArrayBuffer>();
   const out: Transferable[] = [];
@@ -111,12 +155,16 @@ export class NnlsWorkerClient {
   private settleInit: ((err: Error) => void) | null = null;
   private requestSeq = 0;
   private offline: OfflineJob | null = null;
+  private engineJob: EngineJob | null = null;
   private dictionary: DictionaryJob | null = null;
   private benchmarkJob: BenchmarkJob | null = null;
   private noiseJob: NoiseJob | null = null;
   private calibrationJob: CalibrationJob | null = null;
   private extractJob: ExtractJob | null = null;
   private buildJob: BuildJob | null = null;
+  private readonly detailJobs = new Map<number, DetailJob>();
+  private rangeJob: RangeJob | null = null;
+  private recordingJob: RecordingJob | null = null;
   private readonly listeners = new Map<OutType, Set<Handler>>();
 
   private readonly onWorkerMessage = (ev: MessageEvent<WorkerOutbound>): void => {
@@ -124,10 +172,22 @@ export class NnlsWorkerClient {
     if (!msg || typeof msg !== "object" || !("type" in msg)) return;
     if (msg.type === "offlineProgress" && this.offline && msg.requestId === this.offline.requestId) {
       this.offline.onProgress?.(msg.done, msg.total);
+    } else if (msg.type === "offlineBatch" && this.offline && msg.requestId === this.offline.requestId) {
+      this.offline.events.push(...msg.events);
+      this.offline.summaries.push(...msg.summaries);
     } else if (msg.type === "offlineDone" && this.offline && msg.requestId === this.offline.requestId) {
       const job = this.offline;
       this.offline = null;
-      job.resolve({ frames: msg.frames, durationMs: msg.durationMs });
+      job.resolve({
+        frames: msg.frames,
+        durationMs: msg.durationMs,
+        events: job.events,
+        summaries: job.summaries,
+      });
+    } else if (msg.type === "engineReady" && this.engineJob && msg.requestId === this.engineJob.requestId) {
+      const job = this.engineJob;
+      this.engineJob = null;
+      job.resolve({ P: msg.P, K: msg.K, positionKeys: msg.positionKeys });
     } else if (msg.type === "dictionaryLoaded" && this.dictionary && msg.requestId === this.dictionary.requestId) {
       const job = this.dictionary;
       this.dictionary = null;
@@ -139,7 +199,13 @@ export class NnlsWorkerClient {
     } else if (msg.type === "noise" && this.noiseJob && msg.requestId === this.noiseJob.requestId) {
       const job = this.noiseJob;
       this.noiseJob = null;
-      job.resolve({ spectrum: msg.spectrum, rms: msg.rms, frames: msg.frames, n: msg.n });
+      job.resolve({
+        spectrum: msg.spectrum,
+        rms: msg.rms,
+        frames: msg.frames,
+        n: msg.n,
+        pcm: msg.pcm ?? new Int16Array(0),
+      });
     } else if (msg.type === "calibration.pluck" && this.calibrationJob && msg.requestId === this.calibrationJob.requestId) {
       const job = this.calibrationJob;
       this.calibrationJob = null;
@@ -172,6 +238,10 @@ export class NnlsWorkerClient {
       const job = this.offline;
       this.offline = null;
       job.reject(new Error(msg.message));
+    } else if (msg.type === "error" && this.engineJob && msg.requestId === this.engineJob.requestId) {
+      const job = this.engineJob;
+      this.engineJob = null;
+      job.reject(new Error(msg.message));
     } else if (msg.type === "error" && this.dictionary && msg.requestId === this.dictionary.requestId) {
       const job = this.dictionary;
       this.dictionary = null;
@@ -196,6 +266,32 @@ export class NnlsWorkerClient {
       const job = this.buildJob;
       this.buildJob = null;
       job.reject(new Error(msg.message));
+    } else if (msg.type === "frameDetail") {
+      const job = this.detailJobs.get(msg.requestId);
+      if (job) {
+        this.detailJobs.delete(msg.requestId);
+        job.resolve(msg);
+      }
+    } else if (msg.type === "error" && msg.requestId !== undefined && this.detailJobs.has(msg.requestId)) {
+      const job = this.detailJobs.get(msg.requestId);
+      this.detailJobs.delete(msg.requestId);
+      job?.reject(new Error(msg.message));
+    } else if (msg.type === "traceRange" && this.rangeJob && msg.requestId === this.rangeJob.requestId) {
+      const job = this.rangeJob;
+      this.rangeJob = null;
+      job.resolve(msg);
+    } else if (msg.type === "error" && this.rangeJob && msg.requestId === this.rangeJob.requestId) {
+      const job = this.rangeJob;
+      this.rangeJob = null;
+      job.reject(new Error(msg.message));
+    } else if (msg.type === "recording" && this.recordingJob && msg.requestId === this.recordingJob.requestId) {
+      const job = this.recordingJob;
+      this.recordingJob = null;
+      job.resolve(msg);
+    } else if (msg.type === "error" && this.recordingJob && msg.requestId === this.recordingJob.requestId) {
+      const job = this.recordingJob;
+      this.recordingJob = null;
+      job.reject(new Error(msg.message));
     }
     const set = this.listeners.get(msg.type);
     if (!set) return;
@@ -207,6 +303,11 @@ export class NnlsWorkerClient {
     if (this.offline) {
       const job = this.offline;
       this.offline = null;
+      job.reject(new Error(message));
+    }
+    if (this.engineJob) {
+      const job = this.engineJob;
+      this.engineJob = null;
       job.reject(new Error(message));
     }
     if (this.dictionary) {
@@ -237,6 +338,18 @@ export class NnlsWorkerClient {
     if (this.buildJob) {
       const job = this.buildJob;
       this.buildJob = null;
+      job.reject(new Error(message));
+    }
+    for (const job of this.detailJobs.values()) job.reject(new Error(message));
+    this.detailJobs.clear();
+    if (this.rangeJob) {
+      const job = this.rangeJob;
+      this.rangeJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.recordingJob) {
+      const job = this.recordingJob;
+      this.recordingJob = null;
       job.reject(new Error(message));
     }
     this.emit({ type: "error", stage: "worker", message });
@@ -270,6 +383,11 @@ export class NnlsWorkerClient {
     this.post({ type: "detachCapture" });
   }
 
+  /** Updates the live capture gain. The next chunk rebuilds the front-end. */
+  setInputGain(inputGain: number): void {
+    this.post({ type: "setInputGain", inputGain });
+  }
+
   setConfig(partial: DeepPartial<DetectorConfig>): void {
     this.post({ type: "setConfig", config: partial });
   }
@@ -285,15 +403,25 @@ export class NnlsWorkerClient {
   analyzeOffline(
     pcm: Float32Array,
     sampleRate: number,
-    opts?: { captureSpectra?: boolean; onProgress?: (done: number, total: number) => void },
-  ): Promise<{ frames: number; durationMs: number }> {
-    if (this.offline) return Promise.reject(new Error("Offline analysis is already running."));
+    opts?: {
+      captureSpectra?: boolean;
+      onProgress?: (done: number, total: number) => void;
+      traceKey?: string;
+      configOverride?: DeepPartial<DetectorConfig>;
+      backend?: SolverBackendName;
+    },
+  ): Promise<OfflineAnalysisResult> {
+    if (this.offline) {
+      const previous = this.offline;
+      this.offline = null;
+      previous.reject(new Error("cancelled"));
+    }
     const worker = this.requireWorker();
     const requestId = ++this.requestSeq;
     const owned =
       pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength ? pcm : pcm.slice();
     return new Promise((resolve, reject) => {
-      this.offline = { requestId, resolve, reject, onProgress: opts?.onProgress };
+      this.offline = { requestId, resolve, reject, onProgress: opts?.onProgress, events: [], summaries: [] };
       try {
         const msg: WorkerInbound = {
           type: "analyzeOffline",
@@ -301,6 +429,9 @@ export class NnlsWorkerClient {
           pcm: owned,
           sampleRate,
           captureSpectra: opts?.captureSpectra ?? false,
+          traceKey: opts?.traceKey,
+          configOverride: opts?.configOverride,
+          backend: opts?.backend,
         };
         worker.postMessage(msg, [arrayBufferOf(owned)]);
       } catch (err) {
@@ -312,6 +443,96 @@ export class NnlsWorkerClient {
 
   subscribeSpectrum(enabled: boolean, maxHz?: number): void {
     this.post({ type: "subscribeSpectrum", enabled, maxHz });
+  }
+
+  loadProfileSession(
+    profile: Pick<GuitarProfile, "id" | "strings" | "referenceA4Hz">,
+    session: { noiseFloor: Float32Array | null; noiseRms: number | null; severeWarnings: boolean } | null,
+  ): Promise<{ P: number; K: number; positionKeys: CellKey[] }> {
+    if (this.engineJob) return Promise.reject(new Error("A profile session load is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const noiseFloor = session?.noiseFloor ? session.noiseFloor.slice() : null;
+    const payload = session
+      ? { noiseFloor, noiseRms: session.noiseRms, severeWarnings: session.severeWarnings }
+      : null;
+    return new Promise((resolve, reject) => {
+      this.engineJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "loadProfileSession", requestId, profile, session: payload };
+        if (noiseFloor) worker.postMessage(msg, [arrayBufferOf(noiseFloor)]);
+        else worker.postMessage(msg);
+      } catch (err) {
+        this.engineJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  resetTracker(): void {
+    this.post({ type: "resetTracker" });
+  }
+
+  subscribeFrames(opts: { summaries: boolean; positionActivations: boolean }): void {
+    this.post({ type: "subscribeFrames", summaries: opts.summaries, positionActivations: opts.positionActivations });
+  }
+
+  getFrame(
+    source: "live" | { traceKey: string },
+    frameIndex: number,
+    topN = 6,
+  ): Promise<FrameDetailMessage> {
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    return new Promise((resolve, reject) => {
+      this.detailJobs.set(requestId, { requestId, resolve, reject });
+      try {
+        const msg: WorkerInbound = { type: "getFrame", requestId, source, frameIndex, topN };
+        worker.postMessage(msg);
+      } catch (err) {
+        this.detailJobs.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  getTraceRange(source: "live" | { traceKey: string }, from: number, to: number): Promise<TraceRangeMessage> {
+    if (this.rangeJob) {
+      this.rangeJob.reject(new Error("cancelled"));
+      this.rangeJob = null;
+    }
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    return new Promise((resolve, reject) => {
+      this.rangeJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "getTraceRange", requestId, source, from, to };
+        worker.postMessage(msg);
+      } catch (err) {
+        this.rangeJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  startRecording(maxSec: number): void {
+    this.post({ type: "startRecording", maxSec });
+  }
+
+  stopRecording(): Promise<RecordingMessage> {
+    if (this.recordingJob) return Promise.reject(new Error("A recording stop is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    return new Promise((resolve, reject) => {
+      this.recordingJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "stopRecording", requestId };
+        worker.postMessage(msg);
+      } catch (err) {
+        this.recordingJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   /** Load the dev harmonic-comb dictionary (`K` even). Resolves with the backend that was created. */
@@ -523,6 +744,10 @@ export class NnlsWorkerClient {
       this.offline.reject(new Error("NNLS worker disposed"));
       this.offline = null;
     }
+    if (this.engineJob) {
+      this.engineJob.reject(new Error("NNLS worker disposed"));
+      this.engineJob = null;
+    }
     if (this.dictionary) {
       this.dictionary.reject(new Error("NNLS worker disposed"));
       this.dictionary = null;
@@ -546,6 +771,16 @@ export class NnlsWorkerClient {
     if (this.buildJob) {
       this.buildJob.reject(new Error("NNLS worker disposed"));
       this.buildJob = null;
+    }
+    for (const job of this.detailJobs.values()) job.reject(new Error("NNLS worker disposed"));
+    this.detailJobs.clear();
+    if (this.rangeJob) {
+      this.rangeJob.reject(new Error("NNLS worker disposed"));
+      this.rangeJob = null;
+    }
+    if (this.recordingJob) {
+      this.recordingJob.reject(new Error("NNLS worker disposed"));
+      this.recordingJob = null;
     }
     this.worker?.terminate();
     this.worker = null;

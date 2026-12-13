@@ -36,25 +36,33 @@ function cellState(skipped: boolean, slots: Record<Intensity, SlotState>): CellS
   return "empty";
 }
 
+/** Coverage for one cell. `plucks` should already be limited to that string and fret. */
+export function cellCoverage(
+  skipped: boolean,
+  string: StringNumber,
+  fret: number,
+  plucks: PluckRecord[],
+): CellCoverage {
+  const slots = emptySlots();
+  for (const intensity of INTENSITIES) {
+    slots[intensity] = slotState(plucks.filter((pluck) => pluck.intensity === intensity));
+  }
+  return {
+    key: positionKey({ string, fret }),
+    string,
+    fret,
+    slots,
+    state: cellState(skipped, slots),
+  };
+}
+
 export function computeCoverage(profile: ProfileRecord, plucks: PluckRecord[]): Map<CellKey, CellCoverage> {
   const skipped = new Set(profile.skippedCells);
   const coverage = new Map<CellKey, CellCoverage>();
   for (const position of positionsForProfile(profile)) {
-    const key = positionKey(position);
-    const slots = emptySlots();
-    for (const intensity of INTENSITIES) {
-      const atSlot = plucks.filter(
-        (pluck) => pluck.string === position.string && pluck.fret === position.fret && pluck.intensity === intensity,
-      );
-      slots[intensity] = slotState(atSlot);
-    }
-    coverage.set(key, {
-      key,
-      string: position.string,
-      fret: position.fret,
-      slots,
-      state: cellState(skipped.has(key), slots),
-    });
+    const atCell = plucks.filter((pluck) => pluck.string === position.string && pluck.fret === position.fret);
+    const cell = cellCoverage(skipped.has(positionKey(position)), position.string, position.fret, atCell);
+    coverage.set(cell.key, cell);
   }
   return coverage;
 }

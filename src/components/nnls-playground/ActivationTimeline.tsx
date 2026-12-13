@@ -1,0 +1,99 @@
+"use client";
+
+import { prepareCanvas, timedDraw } from "./canvas";
+import { usePlayground } from "./context";
+import { Panel } from "./Panel";
+import { useRef } from "react";
+import { useThrottledFrame } from "./useThrottledFrame";
+
+export function ActivationTimeline() {
+  const api = usePlayground();
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useThrottledFrame(12, () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = prepareCanvas(canvas);
+    if (!ctx) return;
+    timedDraw(api.drawMeter, "timeline", () => {
+      const width = canvas.clientWidth || 320;
+      const height = canvas.clientHeight || 160;
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = "#09090b";
+      ctx.fillRect(0, 0, width, height);
+      const trace = api.state.mode === "trace" ? api.trace : null;
+      const frames = trace ? trace.summaries : api.ring.frames();
+      const P = trace ? trace.P : api.ring.P;
+      const keys = api.dictionary?.positionKeys ?? [];
+      if (frames.length === 0 || P <= 0) return;
+      const lane = api.state.compareBasicPitch && api.state.mode === "live" ? 28 : 0;
+      const plotH = height - lane;
+      const image = ctx.createImageData(frames.length, P);
+      let max = 1e-6;
+      for (let frame = 0; frame < frames.length; frame++) {
+        for (let position = 0; position < P; position++) {
+          const value = trace
+            ? trace.positionActivations[frame * P + position] ?? 0
+            : api.ring.activationsAt(frames[frame].frameIndex)?.[position] ?? 0;
+          if (value > max) max = value;
+        }
+      }
+      for (let frame = 0; frame < frames.length; frame++) {
+        for (let position = 0; position < P; position++) {
+          const value = trace
+            ? trace.positionActivations[frame * P + position] ?? 0
+            : api.ring.activationsAt(frames[frame].frameIndex)?.[position] ?? 0;
+          const row = P - 1 - position;
+          const offset = (row * frames.length + frame) * 4;
+          const t = Math.max(0, Math.min(1, value / max));
+          image.data[offset] = 20 + t * 40;
+          image.data[offset + 1] = 20 + t * 180;
+          image.data[offset + 2] = 24 + t * 80;
+          image.data[offset + 3] = 255;
+        }
+      }
+      const bitmap = document.createElement("canvas");
+      bitmap.width = frames.length;
+      bitmap.height = P;
+      bitmap.getContext("2d")?.putImageData(image, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitmap, 0, 0, width, plotH);
+      const events = trace ? trace.events : api.events.list();
+      const time0 = frames[0].timeMs;
+      const time1 = frames[frames.length - 1].timeMs;
+      const xOf = (timeMs: number) => ((timeMs - time0) / Math.max(1, time1 - time0)) * width;
+      for (const event of events) {
+        if (event.type !== "note_on" && event.type !== "note_update") continue;
+        const position = event.note.position;
+        if (!position) continue;
+        const key = `${position.string}:${position.fret}`;
+        const index = keys.indexOf(key);
+        if (index < 0) continue;
+        const y = ((P - 1 - index) / P) * plotH;
+        const end = event.note.endMs ?? time1;
+        ctx.fillStyle = event.note.positionStatus === "verified" ? "rgba(52,211,153,0.85)" : "rgba(251,146,60,0.35)";
+        ctx.fillRect(xOf(event.note.startMs), y, Math.max(1, xOf(end) - xOf(event.note.startMs)), plotH / P);
+      }
+      if (lane > 0) {
+        const marks = api.pitches.list();
+        ctx.fillStyle = "#18181b";
+        ctx.fillRect(0, plotH, width, lane);
+        for (const mark of marks) {
+          const midi = Math.max(40, Math.min(84, mark.midi));
+          const y = plotH + ((84 - midi) / 44) * lane;
+          ctx.fillStyle = "#38bdf8";
+          ctx.fillRect(xOf(mark.startMs), y, Math.max(2, xOf(mark.endMs ?? time1) - xOf(mark.startMs)), 3);
+        }
+      }
+    });
+  }, [api.state.mode, api.state.compareBasicPitch, api.trace, api.dictionary]);
+
+  return (
+    <Panel title="Activation timeline">
+      <canvas ref={canvasRef} className="h-40 w-full" />
+      <p className="mt-1 text-xs text-zinc-500">
+        String 1 is at the top. Verified notes are solid. Unverified notes are translucent. The blue lane is live Basic Pitch.
+      </p>
+    </Panel>
+  );
+}

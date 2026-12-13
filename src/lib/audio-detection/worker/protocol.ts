@@ -1,8 +1,9 @@
 import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
+import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
-import type { PluckQuality, PluckVerdict, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
+import type { CellKey, PluckQuality, PluckVerdict, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
 import type { CalibrationConfig, DeepPartial, DetectorConfig, FeatureConfig } from "@/lib/audio-detection/shared/config";
-import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
+import type { GuitarProfile, Intensity, Position, SolverBackendName, TemplateVariant } from "@/lib/audio-detection/shared/types";
 
 export type { BenchResult };
 
@@ -11,8 +12,9 @@ export type { BenchResult };
  * Later phases add variants; the ones below keep their meaning.
  * M1B adds `loadSyntheticDictionary`, `benchmark`, and selects the solver backend through `setConfig`.
  * M2A adds loadDictionary, measureNoise, calibration.begin, calibration.cancel, and buildDictionary.
- * M3A adds loadProfileSession and resetTracker.
- * M3B adds getFrame and getTraceRange.
+ * M2B adds setInputGain, and includes the analysis-rate PCM on the noise result.
+ * M3A adds loadProfileSession, resetTracker, subscribeFrames, frameSummary, event, offlineBatch, and engineReady.
+ * M3B adds getFrame, getTraceRange, startRecording, stopRecording, and the trace fields on analyzeOffline.
  */
 
 /** Main thread → worker. */
@@ -29,6 +31,8 @@ export type WorkerInbound =
   | { type: "attachCapture"; port: MessagePort; sourceSampleRate: number; inputGain: number }
   /** Stop reading the capture port. In-flight buffers are still recycled. */
   | { type: "detachCapture" }
+  /** Replace the capture gain and rebuild the front-end on the next chunk. */
+  | { type: "setInputGain"; inputGain: number }
   /** Merge into the current detector config. */
   | { type: "setConfig"; config: DeepPartial<DetectorConfig> }
   /** Begin emitting frames from the attached capture. */
@@ -37,7 +41,8 @@ export type WorkerInbound =
   | { type: "stopLive" }
   /**
    * Run the front-end over a whole buffer. `pcm` is transferred.
-   * `captureSpectra` is accepted and ignored until M3B stores traces.
+   * `traceKey` keeps an offline trace store so `getFrame` can recompute that run.
+   * `configOverride` and `backend` apply only to this run.
    */
   | {
       type: "analyzeOffline";
@@ -45,7 +50,30 @@ export type WorkerInbound =
       pcm: Float32Array;
       sampleRate: number;
       captureSpectra: boolean;
+      traceKey?: string;
+      configOverride?: DeepPartial<DetectorConfig>;
+      backend?: SolverBackendName;
     }
+  /** Recompute one stored frame. `source` is the live ring or an offline `traceKey`. */
+  | {
+      type: "getFrame";
+      requestId: number;
+      source: "live" | { traceKey: string };
+      frameIndex: number;
+      topN?: number;
+    }
+  /** Copy a span of stored frames. `to` is exclusive. */
+  | {
+      type: "getTraceRange";
+      requestId: number;
+      source: "live" | { traceKey: string };
+      from: number;
+      to: number;
+    }
+  /** Start accumulating source-rate mono PCM. `maxSec` caps the take (300 in the playground). */
+  | { type: "startRecording"; maxSec: number }
+  /** Stop the take and return the Int16 PCM plus the live events. */
+  | { type: "stopRecording"; requestId: number }
   /** Smoke-panel spectrum copy, posted at 10 Hz or slower. */
   | { type: "subscribeSpectrum"; enabled: boolean; maxHz?: number }
   /** Feature noise floor (length F) and the broadband noise RMS used by the onset gate. */
@@ -93,14 +121,31 @@ export type WorkerInbound =
   /** Build a compiled dictionary. Leakage solves use a frozen clock. */
   | { type: "buildDictionary"; requestId: number; input: TemplateBuildInput }
   /** Install a compiled dictionary. `loadSyntheticDictionary` stays available. */
-  | { type: "loadDictionary"; requestId: number; dictionary: CompiledDictionary };
+  | { type: "loadDictionary"; requestId: number; dictionary: CompiledDictionary }
+  /** Build the live detection engine on the solver installed by `loadDictionary`. */
+  | {
+      type: "loadProfileSession";
+      requestId: number;
+      profile: Pick<GuitarProfile, "id" | "strings" | "referenceA4Hz">;
+      session: { noiseFloor: Float32Array | null; noiseRms: number | null; severeWarnings: boolean } | null;
+    }
+  /** Clear tracker state without emitting `note_off`. */
+  | { type: "resetTracker" }
+  /** Opt in to `frameSummary`. `positionActivations` is copied and transferred only when true. */
+  | { type: "subscribeFrames"; summaries: boolean; positionActivations: boolean };
 
 /** Worker → main thread. */
 export type WorkerOutbound =
   /** Init finished. `simd` is the engine probe, `backend` is the solver that probe selected. */
   | { type: "ready"; requestId: number; backend: "none" | SolverBackendName; simd: boolean }
-  /** Throttled to 15 Hz. Replaced by `frameSummary` in later phases. */
-  | { type: "frameTick"; frameIndex: number; timeMs: number; rms: number; peak: number; gapBefore: boolean }
+  /** Compact frame. Posted only while `subscribeFrames` is on. */
+  | { type: "frameSummary"; summary: FrameSummary; positionActivations?: Float32Array }
+  /** A note or chord from the live engine. Always posted. */
+  | { type: "event"; event: DetectorEvent }
+  /** Offline engine batch, every 256 frames, then the remainder before `offlineDone`. */
+  | { type: "offlineBatch"; requestId: number; summaries: FrameSummary[]; events: DetectorEvent[] }
+  /** `loadProfileSession` finished. */
+  | { type: "engineReady"; requestId: number; P: number; K: number; positionKeys: CellKey[] }
   /** An onset from the 1024/256 detector. */
   | { type: "onset"; sample: number; timeMs: number; flux: number }
   /** Copy of the current feature bins. At most 10 Hz. */
@@ -121,6 +166,10 @@ export type WorkerOutbound =
       queueDepth: number;
       featureMsP50: number;
       featureMsP95: number;
+      featureMsP99: number;
+      decodeMsP50: number;
+      decodeMsP95: number;
+      decodeMsP99: number;
       lagMs: number;
       chunkAllocs: number;
       /** Nearest-rank percentiles of the recent solve-time ring. */
@@ -142,10 +191,52 @@ export type WorkerOutbound =
   | { type: "offlineProgress"; requestId: number; done: number; total: number }
   /** Offline analysis finished. `durationMs` is processing time. */
   | { type: "offlineDone"; requestId: number; frames: number; durationMs: number }
+  /** One stored frame, recomputed from analysis-rate samples. Arrays are transferred. */
+  | {
+      type: "frameDetail";
+      requestId: number;
+      frameIndex: number;
+      observed: Float32Array;
+      reconstructed: Float32Array;
+      residual: Float32Array;
+      h: Float32Array;
+      contributions: Array<{ col: number; key: CellKey; variant: TemplateVariant; values: Float32Array }>;
+      weightedObjective: number;
+      binLo: number;
+      binHz: number;
+    }
+  /** A copied span of a trace store. Activation arrays are transferred. */
+  | {
+      type: "traceRange";
+      requestId: number;
+      summaries: FrameSummary[];
+      activations: Float32Array;
+      positionActivations: Float32Array;
+    }
+  /** Source-rate mono take. `pcm` is transferred. */
+  | {
+      type: "recording";
+      requestId: number;
+      pcm: Int16Array;
+      sampleRate: number;
+      durationMs: number;
+      liveEvents: DetectorEvent[];
+    }
+  /** The take reached `maxSec` and was stopped. A `recording` message follows or precedes it. */
+  | { type: "recordingLimit" }
   /** A handler failed. The worker keeps running. */
   | { type: "error"; stage: string; message: string; requestId?: number }
-  /** `measureNoise` finished. `spectrum` and `frames` are transferred. */
-  | { type: "noise"; requestId: number; spectrum: Float32Array; rms: number; frames: Float32Array; n: number }
+  /** `measureNoise` finished. `spectrum`, `frames`, and `pcm` are transferred. */
+  | {
+      type: "noise";
+      requestId: number;
+      spectrum: Float32Array;
+      rms: number;
+      frames: Float32Array;
+      n: number;
+      /** Analysis-rate silence, same clock as the measured frames. */
+      pcm: Int16Array;
+    }
   /** Latest pitch-probe window. */
   | { type: "pitch"; hz: number | null; confidence: number; rms: number; timeMs: number }
   /** The segmenter is armed. */

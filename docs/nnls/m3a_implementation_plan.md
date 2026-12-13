@@ -1,6 +1,6 @@
 # M3A — Detection Engine, Position Decoder, Note Tracker and Detector API
 
-Status: Not started
+Status: Implemented
 Last updated: 2026-12-13
 Links: [README](README.md) · [Requirements draft](requirements_draft.md) §6–§8 · Previous: [M2A](m2a_implementation_plan.md) (M2B is not required) · Next: [M3B](m3b_implementation_plan.md), [M4](m4_implementation_plan.md)
 
@@ -432,13 +432,22 @@ Also add determinism tests: running the same input twice gives identical events 
 
 | Scenario | Pitch recall | Position verified-correct | Wrong-and-verified | Notes |
 | --- | --- | --- | --- | --- |
-| singles | | | | |
-| duplicatePitch | | | | |
-| unison | | | | |
-| chords | | | | |
+| singles | 100% | 100% | 0% | 30 notes, 0 extra `note_on`. `ts` and `wasm-simd` event lists matched 100%. |
+| duplicatePitch | — | 100% correct or unverified with the truth in `alternatives` | 0% | Six same-pitch notes, one at a time. |
+| unison | — | one unverified note, truth kept as an alternative | 0% | Not two separate notes. |
+| chords | 95.8% | — | — | 5 chord events, each `noteIds.length` within ±1 of the voicing. |
 
-- Live latency (desktop / Android):
-- Any loosened assertion (with reason):
+Silence produced 0 `note_on`. Reattack produced a `note_off(reattack)` plus a new `note_on` for every repluck (100%). A one-second gap ended the sustained note with `endReason: "gap"` and `endMs` at or before the hole. Two offline runs matched exactly apart from `emittedAtMs`. A WAV round-trip (`encodeWavInt16` then `decodeWav`) matched the direct engine events exactly. The e2e file runs in about 5 seconds.
+
+- Live latency (desktop / Android): not measured in Node. Desktop is checked on `/dev/detector/nnls`. Android with iRig is still a manual check.
+- Any loosened assertion (with reason): none of the §5.10 bounds were lowered. The synthetic run does change three configs, because the defaults do not converge on this dictionary:
+  - `timeBudgetMs` 100 and `maxSweeps` 120 (defaults 8 and 30). At 30 sweeps, frames stop on `maxIter` and the tracker treats them as pitch-only.
+  - `onsetBackdateMs` 280 in the e2e only (default stays 120). Upper voices in a chord become candidates about 200 ms after the bass onset, once the 186 ms analysis window is full of sustain. A 120 ms backdate leaves `startMs` outside the strum window, so those notes open a second chord.
+- Implementation notes that are not threshold changes:
+  - A chord stays open until `timeMs` passes `firstStartMs + strumWindowMs + onsetBackdateMs`, so a note can still join after its `startMs` is backdated.
+  - Reattack arms on the onset and then waits up to `onsetBackdateMs` for the activation to reach `reattackRatio` times the pre-onset level. The onset detector leads the STFT, so the jump is often one or two hops late. Comparing with the pre-onset level keeps a strum onset from retriggering a note that is already loud.
+  - A confirmed position keeps its feed on a gated frame, so one solver-gated hop does not release it.
+  - The synthetic guitar uses a 120 ms raised-cosine fade, so the end of a note is not a second onset. Chord voices use velocity `0.22 + 0.1 * (6 - string)` so the treble strings are not buried in the bass energy. Reattack plucks lock partial phase to absolute time, so the overlap stays a scaled copy of one template instead of a random cancellation.
 
 ## 10. Risks and gotchas
 

@@ -60,6 +60,7 @@ export interface ProfileRepository {
   getDictionaryById(id: string): Promise<CompiledDictionary | undefined>;
   setSkippedCell(profileId: string, key: CellKey, skipped: boolean): Promise<void>;
   saveSession(session: SessionRecord): Promise<void>;
+  getSession(id: string): Promise<SessionRecord | undefined>;
   latestSession(profileId: string): Promise<SessionRecord | undefined>;
   saveTrace(trace: TraceRecord): Promise<void>;
   listTraces(profileId?: string): Promise<TraceRecord[]>;
@@ -412,6 +413,15 @@ export function createProfileRepository(db: Promise<IDBPDatabase<DetectorDB>> = 
       await runWrite(async (tx) => {
         await tx.objectStore("sessions").put(session);
       });
+    },
+
+    async getSession(id: string): Promise<SessionRecord | undefined> {
+      try {
+        const connection = await database();
+        return connection.get("sessions", id);
+      } catch (error) {
+        throw toStorageError(error);
+      }
     },
 
     async latestSession(profileId: string): Promise<SessionRecord | undefined> {
