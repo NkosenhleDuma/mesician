@@ -17,9 +17,13 @@ import {
   type AudioInputInfo,
 } from "@/lib/audio-detection/capture/input-devices";
 import { PcmStreamCapture, type ChannelSelect, type MeterReading } from "@/lib/audio-detection/capture/pcm-stream-capture";
+import { probePitchWindow } from "@/lib/audio-detection/calibration/noise";
+import { synthPluck } from "@/lib/audio-detection/dsp/__test-utils__/synth";
 import { decodeWav, toMono } from "@/lib/audio-detection/dsp/wav";
 import { formatBenchMarkdown } from "@/lib/audio-detection/nnls/benchmark";
-import { DEFAULT_DETECTOR_CONFIG, type SolverConfig } from "@/lib/audio-detection/shared/config";
+import { requestPersistentStorage } from "@/lib/audio-detection/profiles/persistence";
+import type { CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
+import { DEFAULT_CALIBRATION_CONFIG, DEFAULT_DETECTOR_CONFIG, type SolverConfig } from "@/lib/audio-detection/shared/config";
 import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
 import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
 import { NnlsWorkerClient } from "@/lib/audio-detection/worker/nnls-worker-client";
@@ -104,6 +108,11 @@ export function SmokePanel() {
   const [benching, setBenching] = useState(false);
   const [benchMarkdown, setBenchMarkdown] = useState("");
   const [copyNote, setCopyNote] = useState<string | null>(null);
+  const [probeOn, setProbeOn] = useState(false);
+  const [pitch, setPitch] = useState<{ hz: number | null; confidence: number; rms: number } | null>(null);
+  const [synthHz, setSynthHz] = useState<string | null>(null);
+  const [captureNote, setCaptureNote] = useState<string | null>(null);
+  const [calBusy, setCalBusy] = useState(false);
 
   const releaseInput = () => {
     const capture = captureRef.current;
@@ -137,6 +146,13 @@ export function SmokePanel() {
     });
     const offErr = client.on("error", (msg) => {
       if (aliveRef.current) setError(msg.message);
+    });
+    const offPitch = client.on("pitch", (msg) => {
+      if (!aliveRef.current) return;
+      setPitch({ hz: msg.hz, confidence: msg.confidence, rms: msg.rms });
+    });
+    void requestPersistentStorage().then((state) => {
+      console.log(`persistent storage: ${state}`);
     });
     void client
       .init({ config: DEFAULT_DETECTOR_CONFIG })
@@ -174,6 +190,7 @@ export function SmokePanel() {
       offTel();
       offSpec();
       offErr();
+      offPitch();
       void releaseInput();
       client.dispose();
       clientRef.current = null;
@@ -358,6 +375,111 @@ export function SmokePanel() {
       if (aliveRef.current) setCopyNote("Copied");
     } catch {
       if (aliveRef.current) setCopyNote("Copy failed");
+    }
+  };
+
+  const toggleProbe = () => {
+    const next = !probeOn;
+    setProbeOn(next);
+    try {
+      clientRef.current?.setPitchProbe(next);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  };
+
+  const readSyntheticA2 = () => {
+    const pcm = synthPluck(45, 0, 0.5, 22050);
+    const probed = probePitchWindow(pcm.subarray(2000, 2000 + 2048), 22050);
+    const cents = probed.hz === null ? null : 1200 * Math.log2(probed.hz / 110);
+    setSynthHz(
+      probed.hz === null
+        ? "no pitch"
+        : `${probed.hz.toFixed(2)} Hz · ${cents?.toFixed(1)} cents · rms ${probed.rms.toFixed(3)}`,
+    );
+  };
+
+  const captureOpenA = async () => {
+    setError(null);
+    setCaptureNote(null);
+    if (!running) {
+      setError("Start live capture before recording a pluck.");
+      return;
+    }
+    const client = clientRef.current;
+    if (!client) {
+      setError("NNLS worker is not ready");
+      return;
+    }
+    setCalBusy(true);
+    try {
+      const result = await client.beginCalibration({
+        position: { string: 5, fret: 0, pitchMidi: 45 },
+        intensity: "normal",
+        expectedHz: 110,
+        armDelayMs: 200,
+        noiseRms: 1e-4,
+        noiseFloor: null,
+        cfg: DEFAULT_CALIBRATION_CONFIG,
+      });
+      if (!aliveRef.current) return;
+      const reasons = result.reasons.length > 0 ? result.reasons.join(", ") : "none";
+      const yin = result.quality.yinHz === null ? "—" : `${result.quality.yinHz.toFixed(1)} Hz`;
+      setCaptureNote(
+        `${result.verdict} · reasons ${reasons} · peak ${result.quality.peak.toFixed(3)} · snr ${result.quality.snrDb.toFixed(1)} dB · sustain ${result.quality.sustainMs.toFixed(0)} ms · yin ${yin}`,
+      );
+    } catch (err) {
+      if (aliveRef.current) setError(errorText(err));
+    } finally {
+      if (aliveRef.current) setCalBusy(false);
+    }
+  };
+
+  const loadToyDictionary = async () => {
+    setError(null);
+    setDictBusy(true);
+    try {
+      const client = clientRef.current;
+      if (!client) throw new Error("NNLS worker is not ready");
+      const range = featureBinRange(DEFAULT_DETECTOR_CONFIG.feature);
+      const columns = new Float32Array(range.F * 2);
+      columns[0] = 1;
+      columns[range.F + 1] = 1;
+      const dictionary: CompiledDictionary = {
+        id: "toy",
+        profileId: "toy",
+        featureFingerprint: "f1-toy",
+        builderVersion: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        F: range.F,
+        K: 2,
+        binLo: range.binLo,
+        binHi: range.binHi,
+        columns,
+        columnNorms: new Float32Array([1, 1]),
+        columnMap: [
+          { string: 6, fret: 0, variant: "attack" },
+          { string: 6, fret: 0, variant: "sustain" },
+        ],
+        positionKeys: ["6:0"],
+        positionColumns: new Int32Array([0, 1]),
+        weights: null,
+        noiseFloor: null,
+        noiseRms: 0,
+        noiseNorm: 0,
+        leakageThresholds: new Float32Array([0]),
+        correlatedPairs: [],
+        missingPositions: [],
+        flaggedPositions: [],
+        sourcePluckIds: [],
+      };
+      const result = await client.loadDictionary(dictionary);
+      if (!aliveRef.current) return;
+      setDictionaryLabel(`K=${result.K} · ${result.backend}`);
+    } catch (err) {
+      if (aliveRef.current) setError(errorText(err));
+    } finally {
+      if (aliveRef.current) setDictBusy(false);
     }
   };
 
@@ -567,6 +689,50 @@ export function SmokePanel() {
             Benchmark runs {BENCH_FRAMES} frames at K = {BENCH_K.join(" and ")}, F = {FEATURE_F}.
           </p>
         )}
+      </section>
+
+      <section className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+        <h2 className="mb-2 font-medium text-zinc-200">Calibration</h2>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={toggleProbe}
+            disabled={!ready}
+            className="rounded-md border border-zinc-700 px-5 py-2.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {probeOn ? "Pitch probe on" : "Pitch probe off"}
+          </button>
+          <button
+            type="button"
+            onClick={readSyntheticA2}
+            className="rounded-md border border-zinc-700 px-5 py-2.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-white"
+          >
+            Synthetic A2
+          </button>
+          <button
+            type="button"
+            onClick={() => void captureOpenA()}
+            disabled={!ready || calBusy}
+            className="rounded-md border border-zinc-700 px-5 py-2.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {calBusy ? "Listening…" : "Capture 5:0 normal"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadToyDictionary()}
+            disabled={!ready || dictBusy}
+            className="rounded-md border border-zinc-700 px-5 py-2.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            Load toy dictionary
+          </button>
+        </div>
+        <p className="mt-2 text-xs text-zinc-400">
+          {pitch
+            ? `live ${pitch.hz === null ? "—" : pitch.hz.toFixed(1)} Hz · conf ${pitch.confidence.toFixed(2)} · rms ${pitch.rms.toFixed(4)}`
+            : "Pitch probe is idle."}
+        </p>
+        {synthHz ? <p className="mt-1 text-xs text-zinc-300">Synthetic A2: {synthHz}</p> : null}
+        {captureNote ? <p className="mt-1 text-xs text-zinc-300">5:0 normal: {captureNote}</p> : null}
       </section>
 
       <section className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">

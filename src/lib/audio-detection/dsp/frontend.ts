@@ -72,6 +72,8 @@ export class FeatureFrontend {
   private framesOut = 0;
   private framesDropped = 0;
   private gaps = 0;
+  /** The view is valid only for the duration of the callback. */
+  private sampleTap: ((samples: Float32Array, count: number, firstAnalysisSample: number) => void) | null = null;
 
   constructor(opts: FrontendOptions, featureOut?: Float32Array) {
     this.feature = opts.feature;
@@ -106,6 +108,7 @@ export class FeatureFrontend {
     const input = this.applyGain(chunk.data);
     const produced = this.resample(input);
     this.highpass.process(this.analysis, 0, produced);
+    if (this.sampleTap && produced > 0) this.sampleTap(this.analysis, produced, this.framer.newestSample);
     this.framer.write(this.analysis, produced);
     const onsets = this.onset.write(this.analysis, produced);
     if (onOnset) {
@@ -138,6 +141,19 @@ export class FeatureFrontend {
   setNoiseFloor(spectrum: Float32Array | null, rms: number | null): void {
     this.extractor.setNoiseFloor(spectrum);
     this.onset.setNoiseRms(rms);
+  }
+
+  setWeights(weights: Float32Array | null): void {
+    this.extractor.setWeights(weights);
+  }
+
+  /**
+   * Called after resampling and the high-pass, before framing.
+   * `samples` is valid only during the callback; `count` is the number of new analysis samples.
+   * `firstAnalysisSample` is the same index space as onset `sample`.
+   */
+  setSampleTap(cb: ((samples: Float32Array, count: number, firstAnalysisSample: number) => void) | null): void {
+    this.sampleTap = cb;
   }
 
   setFeatureOutput(buf: Float32Array): void {

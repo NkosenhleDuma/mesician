@@ -123,7 +123,7 @@ flowchart TD
 | `src/lib/audio-detection/nnls/{engine,decoder,tracker}.ts` | Pipeline | M3A |
 | `src/lib/audio-detection/profiles/{db,repository,schema,export,import}.ts` | Persistence | M2A |
 | `src/lib/audio-detection/profiles/{status,persistence,rebuild}.ts` | Coverage/status, storage persistence + quota, rebuild from audio | M2A |
-| `src/lib/audio-detection/calibration/{segmenter,quality,frames,template-builder,duplicate-pitches,noise}.ts` | Calibration back end | M2A |
+| `src/lib/audio-detection/calibration/{segmenter,quality,frames,template-builder,duplicate-pitches,noise,pcm}.ts` | Calibration back end | M2A |
 | `src/lib/audio-detection/calibration/wizard-state.ts` | Wizard state machine | M2B (validation step M4) |
 | `src/lib/audio-detection/calibration/validation-prompts.ts` | Validation-round prompt generator | M4 |
 | `src/lib/audio-detection/detector/{detector,emitter,nnls-detector,basic-pitch-adapter}.ts` | Detector API | M3A |

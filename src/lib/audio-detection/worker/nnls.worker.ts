@@ -1,6 +1,13 @@
 /// <reference lib="webworker" />
 
+import { extractPluckFrames } from "@/lib/audio-detection/calibration/frames";
+import { NoiseMeasurer, probePitchWindow } from "@/lib/audio-detection/calibration/noise";
+import { floatToInt16, int16ToFloat } from "@/lib/audio-detection/calibration/pcm";
+import { assessPluck } from "@/lib/audio-detection/calibration/quality";
+import { PluckSegmenter, type CapturedPluck } from "@/lib/audio-detection/calibration/segmenter";
+import { buildDictionary } from "@/lib/audio-detection/calibration/template-builder";
 import { benchmarkFrames, percentileOf, type BenchResult } from "@/lib/audio-detection/nnls/benchmark";
+import { createTsSolver } from "@/lib/audio-detection/nnls/solver-ts";
 import { createBestSolver, loadWasmModule, simdSupported, wasmModuleUrl } from "@/lib/audio-detection/nnls/solver-wasm";
 import type { NnlsSolver, SolverParams } from "@/lib/audio-detection/nnls/solver-types";
 import {
@@ -11,11 +18,13 @@ import {
 import {
   DEFAULT_DETECTOR_CONFIG,
   mergeDetectorConfig,
+  type CalibrationConfig,
   type DetectorConfig,
   type SolverConfig,
 } from "@/lib/audio-detection/shared/config";
-import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
-import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
+import { featureBinRange, featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
+import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
+import { FeatureExtractor } from "@/lib/audio-detection/dsp/features";
 import { FeatureFrontend, type FeatureFrame } from "@/lib/audio-detection/dsp/frontend";
 import type { Onset } from "@/lib/audio-detection/dsp/onset";
 import type { PcmChunkMessage, WorkerInbound, WorkerOutbound } from "./protocol";
@@ -46,9 +55,38 @@ let dictionaryColumns: Float32Array | null = null;
 let dictionaryK = 0;
 let dictionarySeed = 1;
 let dictionaryGridKey = "";
+let dictionaryKind: "synthetic" | "compiled" = "synthetic";
+let dictionaryWeights: Float32Array | null = null;
+let dictionaryNoiseFloor: Float32Array | null = null;
+let dictionaryNoiseRms: number | null = null;
+let dictionaryNoiseNorm = 0;
 let reportedBackend: SolverBackendName = "ts";
 let coldNext = true;
 let installTail: Promise<void> = Promise.resolve();
+
+let rawFrames = false;
+let noiseJob: { requestId: number; measurer: NoiseMeasurer } | null = null;
+let segmenter: PluckSegmenter | null = null;
+let calibration: {
+  requestId: number;
+  position: Position;
+  intensity: Intensity;
+  expectedHz: number;
+  noiseRms: number;
+  noiseFloor: Float32Array | null;
+  cfg: CalibrationConfig;
+} | null = null;
+let calibrationToken = 0;
+let calibrationBusy = false;
+let pitchProbe = false;
+let lastAnalysisSample = 0;
+let currentChunkClipped = false;
+const PITCH_RING = 4096;
+const pitchRing = new Float32Array(PITCH_RING);
+let pitchPos = 0;
+let pitchCount = 0;
+let pitchSamples = 0;
+let lastPitchMs = 0;
 
 const pending: PcmChunkMessage[] = [];
 let scheduled = false;
@@ -144,6 +182,67 @@ function enqueueInstall(task: () => Promise<void>): Promise<void> {
   return run;
 }
 
+function sessionSpectrum(): Float32Array | null {
+  return noiseSpectrum ?? dictionaryNoiseFloor;
+}
+
+function sessionRms(): number | null {
+  return noiseRms ?? dictionaryNoiseRms;
+}
+
+function applyExtractorState(active: FeatureFrontend): void {
+  if (rawFrames) {
+    active.setNoiseFloor(null, null);
+    active.setWeights(null);
+    return;
+  }
+  active.setNoiseFloor(sessionSpectrum(), sessionRms());
+  active.setWeights(dictionaryWeights);
+  liveSolver?.setNoiseNorm(dictionaryNoiseNorm);
+}
+
+function pushPitch(samples: Float32Array, count: number): void {
+  for (let i = 0; i < count; i++) {
+    pitchRing[pitchPos] = samples[i];
+    pitchPos += 1;
+    if (pitchPos === PITCH_RING) pitchPos = 0;
+  }
+  pitchCount = Math.min(PITCH_RING, pitchCount + count);
+  pitchSamples += count;
+  const now = performance.now();
+  if (pitchCount < 2048 || now - lastPitchMs < 100) return;
+  lastPitchMs = now;
+  const window = new Float32Array(2048);
+  const start = (pitchPos - 2048 + PITCH_RING) % PITCH_RING;
+  for (let i = 0; i < 2048; i++) window[i] = pitchRing[(start + i) % PITCH_RING];
+  const probed = probePitchWindow(window, config.feature.analysisRate);
+  post({
+    type: "pitch",
+    hz: probed.hz,
+    confidence: probed.confidence,
+    rms: probed.rms,
+    timeMs: (pitchSamples / config.feature.analysisRate) * 1000,
+  });
+}
+
+function bindSampleTap(active: FeatureFrontend): void {
+  active.setSampleTap((samples, count, first) => {
+    lastAnalysisSample = first + count;
+    if (pitchProbe) pushPitch(samples, count);
+    if (!segmenter) return;
+    if (currentChunkClipped) segmenter.noteSourceClipped(first, count);
+    segmenter.pushSamples(samples, count, first);
+  });
+}
+
+function clearCompiledMetadata(): void {
+  dictionaryKind = "synthetic";
+  dictionaryWeights = null;
+  dictionaryNoiseFloor = null;
+  dictionaryNoiseRms = null;
+  dictionaryNoiseNorm = 0;
+}
+
 function bindFeatureOutput(active: FeatureFrontend): void {
   if (!liveSolver) return;
   if (liveSolver.F !== featureBinRange(config.feature).F) return;
@@ -204,10 +303,12 @@ function ensureFrontend(): FeatureFrontend | null {
       deferFrames: true,
       onFeatureMs: noteFeatureMs,
     });
-    frontend.setNoiseFloor(noiseSpectrum, noiseRms);
+    frontend.setNoiseFloor(sessionSpectrum(), sessionRms());
     frontendKey = key;
     binLo = featureBinRange(config.feature).binLo;
     bindFeatureOutput(frontend);
+    bindSampleTap(frontend);
+    applyExtractorState(frontend);
   }
   return frontend;
 }
@@ -216,11 +317,12 @@ function handleFrame(frame: FeatureFrame): void {
   framesThisSecond += 1;
   lastFrameMs = frame.timeMs;
   hadFrame = true;
-  const solver = liveSolver;
-  if (solver && solver.observation() === frame.features) {
+  if (noiseJob) {
+    if (noiseJob.measurer.pushFrame(frame.features, frame.rms)) finishNoise();
+  } else if (!segmenter && liveSolver && liveSolver.observation() === frame.features) {
     const warm = !frame.gapBefore && !coldNext;
     coldNext = false;
-    noteSolver(solver.solve(solverParams(config.solver), warm));
+    noteSolver(liveSolver.solve(solverParams(config.solver), warm));
   }
   const now = performance.now();
   if (now - lastFrameTick >= FRAME_TICK_MS) {
@@ -327,6 +429,7 @@ function drain(): void {
         lastAllocs = chunk.allocs;
         const endFrame = chunk.ctxFrameAtStart + chunk.data.length;
         newestSourceMs = (endFrame / sourceRate) * 1000;
+        currentChunkClipped = chunk.clipped;
         active.pushChunk(
           {
             data: chunk.data,
@@ -335,8 +438,13 @@ function drain(): void {
             gap: chunk.gap,
           },
           handleFrame,
-          handleOnset,
+          (onset) => {
+            handleOnset(onset);
+            segmenter?.pushOnset(onset);
+          },
         );
+        const captured = segmenter?.poll() ?? null;
+        if (captured) void completeCalibration(captured);
       }
     } catch (err) {
       fail("drain", err);
@@ -421,11 +529,13 @@ async function probeSolver(requestId: number): Promise<void> {
 
 async function loadSynthetic(msg: Extract<WorkerInbound, { type: "loadSyntheticDictionary" }>): Promise<void> {
   const grid = featureGrid();
+  clearCompiledMetadata();
   dictionaryColumns = synthHarmonicDictionary(msg.K, grid);
   dictionaryK = msg.K;
   dictionarySeed = msg.seed;
   dictionaryGridKey = featureGridKey();
   const installed = await installSolver(config.solver.backend);
+  applyLiveExtractor();
   post({ type: "dictionaryLoaded", requestId: msg.requestId, K: msg.K, backend: installed.backend });
   reportFallback(installed.backend, installed.fallbackReason);
   publishTelemetry();
@@ -507,15 +617,20 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       const backendChanged = config.solver.backend !== previousBackend;
       const gridChanged = featureGridKey() !== previousGrid;
       if (dictionaryColumns && (backendChanged || gridChanged)) {
-        void enqueueInstall(async () => {
-          if (dictionaryGridKey !== featureGridKey()) {
-            dictionaryColumns = synthHarmonicDictionary(dictionaryK, featureGrid());
-            dictionaryGridKey = featureGridKey();
-          }
-          const installed = await installSolver(config.solver.backend);
-          reportFallback(installed.backend, installed.fallbackReason);
-          publishTelemetry();
-        }).catch((err) => fail("setConfig", err));
+        if (dictionaryKind === "compiled" && gridChanged) {
+          fail("setConfig", new Error("Compiled dictionary does not match the feature grid."));
+        } else {
+          void enqueueInstall(async () => {
+            if (dictionaryKind === "synthetic" && dictionaryGridKey !== featureGridKey()) {
+              dictionaryColumns = synthHarmonicDictionary(dictionaryK, featureGrid());
+              dictionaryGridKey = featureGridKey();
+            }
+            const installed = await installSolver(config.solver.backend);
+            applyLiveExtractor();
+            reportFallback(installed.backend, installed.fallbackReason);
+            publishTelemetry();
+          }).catch((err) => fail("setConfig", err));
+        }
       }
       if (live) ensureFrontend();
       return;
@@ -546,13 +661,24 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       live = false;
       frontend = null;
       frontendKey = "";
+      if (noiseJob) {
+        const requestId = noiseJob.requestId;
+        noiseJob = null;
+        rawFrames = false;
+        fail("measureNoise", new Error("Live capture stopped."), requestId);
+      }
+      if (calibration) {
+        const requestId = calibration.requestId;
+        dropCalibration();
+        fail("calibration.begin", new Error("Live capture stopped."), requestId);
+      }
       return;
     }
     case "setNoiseProfile": {
       if (!requireInit("setNoiseProfile")) return;
       noiseSpectrum = msg.spectrum;
       noiseRms = msg.rms;
-      frontend?.setNoiseFloor(noiseSpectrum, noiseRms);
+      if (frontend) applyExtractorState(frontend);
       return;
     }
     case "subscribeSpectrum": {
@@ -576,9 +702,238 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       void runBenchmark(msg).catch((err) => fail("benchmark", err, msg.requestId));
       return;
     }
+    case "measureNoise": {
+      if (!requireInit("measureNoise", msg.requestId)) return;
+      if (!live || !ensureFrontend()) {
+        fail("measureNoise", new Error("Live capture is not running."), msg.requestId);
+        return;
+      }
+      if (noiseJob || calibrationBusy) {
+        fail("measureNoise", new Error("Another calibration job is running."), msg.requestId);
+        return;
+      }
+      const range = featureBinRange(config.feature);
+      rawFrames = true;
+      if (frontend) applyExtractorState(frontend);
+      noiseJob = {
+        requestId: msg.requestId,
+        measurer: new NoiseMeasurer(range.F, msg.durationMs, config.feature.hop, config.feature.analysisRate),
+      };
+      return;
+    }
+    case "pitchProbe": {
+      if (!requireInit("pitchProbe")) return;
+      pitchProbe = msg.enabled;
+      return;
+    }
+    case "calibration.begin": {
+      if (!requireInit("calibration.begin", msg.requestId)) return;
+      if (!live || !ensureFrontend()) {
+        fail("calibration.begin", new Error("Live capture is not running."), msg.requestId);
+        return;
+      }
+      if (noiseJob || calibrationBusy) {
+        fail("calibration.begin", new Error("Another calibration job is running."), msg.requestId);
+        return;
+      }
+      calibrationToken += 1;
+      calibrationBusy = true;
+      segmenter = new PluckSegmenter(msg.cfg, config.feature);
+      segmenter.arm(lastAnalysisSample, msg.armDelayMs);
+      calibration = {
+        requestId: msg.requestId,
+        position: msg.position,
+        intensity: msg.intensity,
+        expectedHz: msg.expectedHz,
+        noiseRms: msg.noiseRms,
+        noiseFloor: msg.noiseFloor && msg.noiseFloor.length === featureBinRange(config.feature).F ? msg.noiseFloor : null,
+        cfg: msg.cfg,
+      };
+      post({ type: "calibration.armed", requestId: msg.requestId });
+      return;
+    }
+    case "calibration.cancel": {
+      if (!requireInit("calibration.cancel")) return;
+      dropCalibration();
+      return;
+    }
+    case "extractFromAudio": {
+      if (!requireInit("extractFromAudio", msg.requestId)) return;
+      void extractAudio(msg).catch((err) => fail("extractFromAudio", err, msg.requestId));
+      return;
+    }
+    case "buildDictionary": {
+      if (!requireInit("buildDictionary", msg.requestId)) return;
+      void buildCompiled(msg).catch((err) => fail("buildDictionary", err, msg.requestId));
+      return;
+    }
+    case "loadDictionary": {
+      if (!requireInit("loadDictionary", msg.requestId)) return;
+      void enqueueInstall(() => loadCompiled(msg)).catch((err) => fail("loadDictionary", err, msg.requestId));
+      return;
+    }
     default:
       return;
   }
+}
+
+function applyLiveExtractor(): void {
+  if (frontend) applyExtractorState(frontend);
+}
+
+function transferable(views: Array<ArrayBufferView | null | undefined>): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  const out: Transferable[] = [];
+  for (const view of views) {
+    if (!view) continue;
+    const buffer = view.buffer;
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0 || seen.has(buffer)) continue;
+    seen.add(buffer);
+    out.push(buffer);
+  }
+  return out;
+}
+
+function finishNoise(): void {
+  const job = noiseJob;
+  if (!job) return;
+  noiseJob = null;
+  rawFrames = false;
+  const result = job.measurer.result();
+  applyLiveExtractor();
+  post(
+    { type: "noise", requestId: job.requestId, spectrum: result.spectrum, rms: result.rms, frames: result.frames, n: result.n },
+    transferable([result.spectrum, result.frames]),
+  );
+}
+
+function dropCalibration(): void {
+  calibrationToken += 1;
+  calibration = null;
+  segmenter = null;
+  calibrationBusy = false;
+}
+
+async function completeCalibration(captured: CapturedPluck): Promise<void> {
+  const job = calibration;
+  const token = calibrationToken;
+  if (!job) return;
+  calibration = null;
+  segmenter = null;
+  try {
+    const feature = config.feature;
+    const extractor = new FeatureExtractor({ ...feature, noiseSubtract: false });
+    const provisional = extractPluckFrames(
+      captured.pcm,
+      captured.onsetIndex,
+      captured.pcm.length,
+      feature,
+      job.cfg,
+      extractor,
+    );
+    const assessed = assessPluck(captured, {
+      expectedHz: job.expectedHz,
+      noiseRms: job.noiseRms,
+      noiseFloor: job.noiseFloor,
+      cfg: job.cfg,
+      feature,
+      sustainSpectrum: provisional.sustainMean,
+    });
+    const frames = extractPluckFrames(
+      captured.pcm,
+      captured.onsetIndex,
+      assessed.sustainEndIndex,
+      feature,
+      job.cfg,
+      extractor,
+    );
+    const fingerprint = await featureFingerprint(feature);
+    if (token !== calibrationToken) return;
+    const pcm = floatToInt16(captured.pcm);
+    calibrationBusy = false;
+    post(
+      {
+        type: "calibration.pluck",
+        requestId: job.requestId,
+        position: job.position,
+        intensity: job.intensity,
+        verdict: assessed.verdict,
+        reasons: assessed.reasons,
+        quality: assessed.quality,
+        pcm,
+        onsetIndex: captured.onsetIndex,
+        sustainEndIndex: assessed.sustainEndIndex,
+        attack: frames.attack,
+        attackCount: frames.attackCount,
+        sustain: frames.sustain,
+        sustainCount: frames.sustainCount,
+        featureFingerprint: fingerprint,
+      },
+      transferable([pcm, frames.attack, frames.sustain]),
+    );
+  } catch (err) {
+    if (token !== calibrationToken) return;
+    calibrationBusy = false;
+    fail("calibration.begin", err, job.requestId);
+  }
+}
+
+async function extractAudio(msg: Extract<WorkerInbound, { type: "extractFromAudio" }>): Promise<void> {
+  const fingerprint = await featureFingerprint(msg.feature);
+  const extractor = new FeatureExtractor({ ...msg.feature, noiseSubtract: false });
+  const items = msg.items.map((item) => {
+    const pcm = int16ToFloat(item.pcm);
+    const frames = extractPluckFrames(pcm, item.onsetIndex, item.sustainEndIndex, msg.feature, msg.cfg, extractor);
+    return {
+      pluckId: item.pluckId,
+      attack: frames.attack,
+      attackCount: frames.attackCount,
+      sustain: frames.sustain,
+      sustainCount: frames.sustainCount,
+      featureFingerprint: fingerprint,
+    };
+  });
+  post(
+    { type: "extracted", requestId: msg.requestId, items },
+    transferable(items.flatMap((item) => [item.attack, item.sustain])),
+  );
+}
+
+async function buildCompiled(msg: Extract<WorkerInbound, { type: "buildDictionary" }>): Promise<void> {
+  const built = await buildDictionary(msg.input, (bins, columns) => createTsSolver(bins, columns, () => 0), (done, total) => {
+    post({ type: "buildProgress", requestId: msg.requestId, done, total });
+  });
+  const { dictionary } = built;
+  post({ type: "dictionaryBuilt", requestId: msg.requestId, dictionary, report: built.report }, transferable([
+    dictionary.columns,
+    dictionary.columnNorms,
+    dictionary.positionColumns,
+    dictionary.weights,
+    dictionary.noiseFloor,
+    dictionary.leakageThresholds,
+  ]));
+}
+
+async function loadCompiled(msg: Extract<WorkerInbound, { type: "loadDictionary" }>): Promise<void> {
+  const range = featureBinRange(config.feature);
+  const dictionary = msg.dictionary;
+  if (dictionary.F !== range.F || dictionary.columns.length !== dictionary.F * dictionary.K) {
+    throw new Error("dictionary F does not match the feature grid");
+  }
+  if (dictionary.weights && dictionary.weights.length !== range.F) throw new Error("dictionary weights length must be F");
+  dictionaryKind = "compiled";
+  dictionaryColumns = dictionary.columns;
+  dictionaryK = dictionary.K;
+  dictionaryGridKey = featureGridKey();
+  dictionaryWeights = dictionary.weights;
+  dictionaryNoiseFloor = dictionary.noiseFloor;
+  dictionaryNoiseRms = dictionary.noiseRms;
+  dictionaryNoiseNorm = dictionary.noiseNorm;
+  const installed = await installSolver(config.solver.backend);
+  applyLiveExtractor();
+  post({ type: "dictionaryLoaded", requestId: msg.requestId, K: dictionary.K, backend: installed.backend });
+  reportFallback(installed.backend, installed.fallbackReason);
+  publishTelemetry();
 }
 
 function analyzeOffline(requestId: number, pcm: Float32Array, sampleRate: number): void {

@@ -553,9 +553,9 @@ export async function rebuildProfile(repo: ProfileRepository, client: NnlsWorker
 
 ## 9. Findings log (fill in)
 
-- iRig input RMS for a normal pluck (sustain) / noise RMS / SNR dB:
-- YIN gate issues (MIN_RMS) observed? Change made?
-- Storage estimate after one full profile with audio:
+- iRig input RMS for a normal pluck (sustain) / noise RMS / SNR dB: not measured in this session. The smoke panel can capture one pluck at 5:0, but no iRig was attached.
+- YIN gate issues (MIN_RMS) observed? Change made? No. `MIN_RMS` stays `0.01`. A synthetic A2 (`synthPluck` MIDI 45) reads about 110.49 Hz, roughly 8 cents sharp, from the shared YIN parabolic step. That is inside a semitone and was left unchanged.
+- Storage estimate after one full profile with audio: `estimateProfileBytes(132)` is 91,954,368 bytes (6 strings, frets 0–21, 3 intensities, audio stored). The figure is the formula, not a measured IndexedDB usage.
 
 ## 10. Risks and gotchas
 

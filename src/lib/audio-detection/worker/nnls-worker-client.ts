@@ -1,6 +1,8 @@
+import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
-import type { DeepPartial, DetectorConfig } from "@/lib/audio-detection/shared/config";
-import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
+import type { CompiledDictionary, PluckQuality, PluckVerdict } from "@/lib/audio-detection/profiles/schema";
+import type { CalibrationConfig, DeepPartial, DetectorConfig, FeatureConfig } from "@/lib/audio-detection/shared/config";
+import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
 import type { WorkerInbound, WorkerOutbound } from "./protocol";
 
 const DEFAULT_INIT_TIMEOUT_MS = 15_000;
@@ -33,6 +35,71 @@ type BenchmarkJob = {
   reject: (err: Error) => void;
 };
 
+type NoiseResult = { spectrum: Float32Array; rms: number; frames: Float32Array; n: number };
+
+type NoiseJob = {
+  requestId: number;
+  resolve: (result: NoiseResult) => void;
+  reject: (err: Error) => void;
+};
+
+export type CalibrationPluckResult = {
+  position: Position;
+  intensity: Intensity;
+  verdict: PluckVerdict;
+  reasons: string[];
+  quality: PluckQuality;
+  pcm: Int16Array;
+  onsetIndex: number;
+  sustainEndIndex: number;
+  attack: Float32Array;
+  attackCount: number;
+  sustain: Float32Array;
+  sustainCount: number;
+  featureFingerprint: string;
+};
+
+type CalibrationJob = {
+  requestId: number;
+  resolve: (result: CalibrationPluckResult) => void;
+  reject: (err: Error) => void;
+};
+
+export type ExtractedPluck = {
+  pluckId: string;
+  attack: Float32Array;
+  attackCount: number;
+  sustain: Float32Array;
+  sustainCount: number;
+  featureFingerprint: string;
+};
+
+type ExtractJob = {
+  requestId: number;
+  resolve: (items: ExtractedPluck[]) => void;
+  reject: (err: Error) => void;
+};
+
+type BuildJob = {
+  requestId: number;
+  resolve: (result: { dictionary: CompiledDictionary; report: BuildReport }) => void;
+  reject: (err: Error) => void;
+  onProgress?: (done: number, total: number) => void;
+};
+
+function transfersOf(views: Array<ArrayBufferView | null | undefined>): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  const out: Transferable[] = [];
+  for (const view of views) {
+    if (!view) continue;
+    const buffer = view.buffer;
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0 || seen.has(buffer)) continue;
+    seen.add(buffer);
+    out.push(buffer);
+  }
+  return out;
+}
+
 /**
  * Main-thread owner of `nnls.worker`.
  * One init at a time. A failed or timed-out init terminates the worker so the next call starts clean.
@@ -46,6 +113,10 @@ export class NnlsWorkerClient {
   private offline: OfflineJob | null = null;
   private dictionary: DictionaryJob | null = null;
   private benchmarkJob: BenchmarkJob | null = null;
+  private noiseJob: NoiseJob | null = null;
+  private calibrationJob: CalibrationJob | null = null;
+  private extractJob: ExtractJob | null = null;
+  private buildJob: BuildJob | null = null;
   private readonly listeners = new Map<OutType, Set<Handler>>();
 
   private readonly onWorkerMessage = (ev: MessageEvent<WorkerOutbound>): void => {
@@ -65,6 +136,38 @@ export class NnlsWorkerClient {
       const job = this.benchmarkJob;
       this.benchmarkJob = null;
       job.resolve(msg.results);
+    } else if (msg.type === "noise" && this.noiseJob && msg.requestId === this.noiseJob.requestId) {
+      const job = this.noiseJob;
+      this.noiseJob = null;
+      job.resolve({ spectrum: msg.spectrum, rms: msg.rms, frames: msg.frames, n: msg.n });
+    } else if (msg.type === "calibration.pluck" && this.calibrationJob && msg.requestId === this.calibrationJob.requestId) {
+      const job = this.calibrationJob;
+      this.calibrationJob = null;
+      job.resolve({
+        position: msg.position,
+        intensity: msg.intensity,
+        verdict: msg.verdict,
+        reasons: msg.reasons,
+        quality: msg.quality,
+        pcm: msg.pcm,
+        onsetIndex: msg.onsetIndex,
+        sustainEndIndex: msg.sustainEndIndex,
+        attack: msg.attack,
+        attackCount: msg.attackCount,
+        sustain: msg.sustain,
+        sustainCount: msg.sustainCount,
+        featureFingerprint: msg.featureFingerprint,
+      });
+    } else if (msg.type === "extracted" && this.extractJob && msg.requestId === this.extractJob.requestId) {
+      const job = this.extractJob;
+      this.extractJob = null;
+      job.resolve(msg.items);
+    } else if (msg.type === "buildProgress" && this.buildJob && msg.requestId === this.buildJob.requestId) {
+      this.buildJob.onProgress?.(msg.done, msg.total);
+    } else if (msg.type === "dictionaryBuilt" && this.buildJob && msg.requestId === this.buildJob.requestId) {
+      const job = this.buildJob;
+      this.buildJob = null;
+      job.resolve({ dictionary: msg.dictionary, report: msg.report });
     } else if (msg.type === "error" && this.offline && msg.requestId === this.offline.requestId) {
       const job = this.offline;
       this.offline = null;
@@ -76,6 +179,22 @@ export class NnlsWorkerClient {
     } else if (msg.type === "error" && this.benchmarkJob && msg.requestId === this.benchmarkJob.requestId) {
       const job = this.benchmarkJob;
       this.benchmarkJob = null;
+      job.reject(new Error(msg.message));
+    } else if (msg.type === "error" && this.noiseJob && msg.requestId === this.noiseJob.requestId) {
+      const job = this.noiseJob;
+      this.noiseJob = null;
+      job.reject(new Error(msg.message));
+    } else if (msg.type === "error" && this.calibrationJob && msg.requestId === this.calibrationJob.requestId) {
+      const job = this.calibrationJob;
+      this.calibrationJob = null;
+      job.reject(new Error(msg.message));
+    } else if (msg.type === "error" && this.extractJob && msg.requestId === this.extractJob.requestId) {
+      const job = this.extractJob;
+      this.extractJob = null;
+      job.reject(new Error(msg.message));
+    } else if (msg.type === "error" && this.buildJob && msg.requestId === this.buildJob.requestId) {
+      const job = this.buildJob;
+      this.buildJob = null;
       job.reject(new Error(msg.message));
     }
     const set = this.listeners.get(msg.type);
@@ -98,6 +217,26 @@ export class NnlsWorkerClient {
     if (this.benchmarkJob) {
       const job = this.benchmarkJob;
       this.benchmarkJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.noiseJob) {
+      const job = this.noiseJob;
+      this.noiseJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.calibrationJob) {
+      const job = this.calibrationJob;
+      this.calibrationJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.extractJob) {
+      const job = this.extractJob;
+      this.extractJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.buildJob) {
+      const job = this.buildJob;
+      this.buildJob = null;
       job.reject(new Error(message));
     }
     this.emit({ type: "error", stage: "worker", message });
@@ -216,6 +355,154 @@ export class NnlsWorkerClient {
     });
   }
 
+  /** Collect raw live frames for `durationMs` (default 2 s). */
+  measureNoise(durationMs = 2000): Promise<NoiseResult> {
+    if (this.noiseJob) return Promise.reject(new Error("A noise measurement is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    return new Promise((resolve, reject) => {
+      this.noiseJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "measureNoise", requestId, durationMs };
+        worker.postMessage(msg);
+      } catch (err) {
+        this.noiseJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  setPitchProbe(enabled: boolean): void {
+    this.post({ type: "pitchProbe", enabled });
+  }
+
+  /** Resolves with the captured pluck. `cancelCalibration` rejects it. */
+  beginCalibration(args: {
+    position: Position;
+    intensity: Intensity;
+    expectedHz: number;
+    armDelayMs: number;
+    noiseRms: number;
+    noiseFloor: Float32Array | null;
+    cfg: CalibrationConfig;
+  }): Promise<CalibrationPluckResult> {
+    if (this.calibrationJob) return Promise.reject(new Error("A calibration capture is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const noiseFloor = args.noiseFloor ? args.noiseFloor.slice() : null;
+    return new Promise((resolve, reject) => {
+      this.calibrationJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = {
+          type: "calibration.begin",
+          requestId,
+          position: args.position,
+          intensity: args.intensity,
+          expectedHz: args.expectedHz,
+          armDelayMs: args.armDelayMs,
+          noiseRms: args.noiseRms,
+          noiseFloor,
+          cfg: args.cfg,
+        };
+        worker.postMessage(msg, transfersOf([noiseFloor]));
+      } catch (err) {
+        this.calibrationJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  cancelCalibration(): void {
+    if (!this.worker || !this.readyResult) return;
+    this.post({ type: "calibration.cancel" });
+    if (!this.calibrationJob) return;
+    const job = this.calibrationJob;
+    this.calibrationJob = null;
+    job.reject(new Error("Calibration cancelled"));
+  }
+
+  extractFromAudio(
+    feature: FeatureConfig,
+    cfg: CalibrationConfig,
+    items: Array<{ pluckId: string; pcm: Int16Array; onsetIndex: number; sustainEndIndex: number }>,
+  ): Promise<ExtractedPluck[]> {
+    if (this.extractJob) return Promise.reject(new Error("Audio extraction is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const copies = items.map((item) => ({ ...item, pcm: item.pcm.slice() }));
+    return new Promise((resolve, reject) => {
+      this.extractJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "extractFromAudio", requestId, feature, cfg, items: copies };
+        worker.postMessage(msg, transfersOf(copies.map((item) => item.pcm)));
+      } catch (err) {
+        this.extractJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  buildDictionary(
+    input: TemplateBuildInput,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{ dictionary: CompiledDictionary; report: BuildReport }> {
+    if (this.buildJob) return Promise.reject(new Error("A dictionary build is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const plucks = input.plucks.map((pluck) => ({
+      ...pluck,
+      attackFrames: pluck.attackFrames.slice(),
+      sustainFrames: pluck.sustainFrames.slice(),
+    }));
+    const frames = input.noise.frames ? input.noise.frames.slice() : null;
+    const floor = input.noise.floor ? input.noise.floor.slice() : null;
+    const copy: TemplateBuildInput = { ...input, plucks, noise: { ...input.noise, frames, floor } };
+    return new Promise((resolve, reject) => {
+      this.buildJob = { requestId, resolve, reject, onProgress };
+      try {
+        const msg: WorkerInbound = { type: "buildDictionary", requestId, input: copy };
+        worker.postMessage(
+          msg,
+          transfersOf([...plucks.flatMap((pluck) => [pluck.attackFrames, pluck.sustainFrames]), frames, floor]),
+        );
+      } catch (err) {
+        this.buildJob = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** Install a compiled dictionary. The caller's arrays stay usable. */
+  loadDictionary(dictionary: CompiledDictionary): Promise<{ K: number; backend: SolverBackendName }> {
+    if (this.dictionary) return Promise.reject(new Error("A dictionary load is already running."));
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const copy: CompiledDictionary = {
+      ...dictionary,
+      columns: dictionary.columns.slice(),
+      columnNorms: dictionary.columnNorms.slice(),
+      positionColumns: dictionary.positionColumns.slice(),
+      weights: dictionary.weights ? dictionary.weights.slice() : null,
+      noiseFloor: dictionary.noiseFloor ? dictionary.noiseFloor.slice() : null,
+      leakageThresholds: dictionary.leakageThresholds.slice(),
+      columnMap: dictionary.columnMap.map((column) => ({ ...column })),
+      correlatedPairs: dictionary.correlatedPairs.map((pair) => [pair[0], pair[1], pair[2]]),
+    };
+    return new Promise((resolve, reject) => {
+      this.dictionary = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = { type: "loadDictionary", requestId, dictionary: copy };
+        worker.postMessage(
+          msg,
+          transfersOf([copy.columns, copy.columnNorms, copy.positionColumns, copy.weights, copy.noiseFloor, copy.leakageThresholds]),
+        );
+      } catch (err) {
+        this.dictionary = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   on<T extends OutType>(type: T, cb: (msg: Extract<WorkerOutbound, { type: T }>) => void): () => void {
     let set = this.listeners.get(type);
     if (!set) {
@@ -243,6 +530,22 @@ export class NnlsWorkerClient {
     if (this.benchmarkJob) {
       this.benchmarkJob.reject(new Error("NNLS worker disposed"));
       this.benchmarkJob = null;
+    }
+    if (this.noiseJob) {
+      this.noiseJob.reject(new Error("NNLS worker disposed"));
+      this.noiseJob = null;
+    }
+    if (this.calibrationJob) {
+      this.calibrationJob.reject(new Error("NNLS worker disposed"));
+      this.calibrationJob = null;
+    }
+    if (this.extractJob) {
+      this.extractJob.reject(new Error("NNLS worker disposed"));
+      this.extractJob = null;
+    }
+    if (this.buildJob) {
+      this.buildJob.reject(new Error("NNLS worker disposed"));
+      this.buildJob = null;
     }
     this.worker?.terminate();
     this.worker = null;

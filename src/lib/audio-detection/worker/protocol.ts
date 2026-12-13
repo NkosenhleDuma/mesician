@@ -1,6 +1,8 @@
+import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
-import type { DeepPartial, DetectorConfig } from "@/lib/audio-detection/shared/config";
-import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
+import type { PluckQuality, PluckVerdict, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
+import type { CalibrationConfig, DeepPartial, DetectorConfig, FeatureConfig } from "@/lib/audio-detection/shared/config";
+import type { Intensity, Position, SolverBackendName } from "@/lib/audio-detection/shared/types";
 
 export type { BenchResult };
 
@@ -61,7 +63,37 @@ export type WorkerInbound =
       F: number;
       frames: number;
       backends: SolverBackendName[];
-    };
+    }
+  /** Collect raw feature frames from the live capture. */
+  | { type: "measureNoise"; requestId: number; durationMs: number }
+  /** Toggle the 100 ms pitch probe on the analysis-rate tap. */
+  | { type: "pitchProbe"; enabled: boolean }
+  /** Arm the pluck segmenter. Requires a live capture. */
+  | {
+      type: "calibration.begin";
+      requestId: number;
+      position: Position;
+      intensity: Intensity;
+      expectedHz: number;
+      armDelayMs: number;
+      noiseRms: number;
+      noiseFloor: Float32Array | null;
+      cfg: CalibrationConfig;
+    }
+  /** Drop the armed segmenter. */
+  | { type: "calibration.cancel" }
+  /** Re-extract stored plucks. The PCM is already at the analysis rate. */
+  | {
+      type: "extractFromAudio";
+      requestId: number;
+      feature: FeatureConfig;
+      cfg: CalibrationConfig;
+      items: Array<{ pluckId: string; pcm: Int16Array; onsetIndex: number; sustainEndIndex: number }>;
+    }
+  /** Build a compiled dictionary. Leakage solves use a frozen clock. */
+  | { type: "buildDictionary"; requestId: number; input: TemplateBuildInput }
+  /** Install a compiled dictionary. `loadSyntheticDictionary` stays available. */
+  | { type: "loadDictionary"; requestId: number; dictionary: CompiledDictionary };
 
 /** Worker → main thread. */
 export type WorkerOutbound =
@@ -111,7 +143,48 @@ export type WorkerOutbound =
   /** Offline analysis finished. `durationMs` is processing time. */
   | { type: "offlineDone"; requestId: number; frames: number; durationMs: number }
   /** A handler failed. The worker keeps running. */
-  | { type: "error"; stage: string; message: string; requestId?: number };
+  | { type: "error"; stage: string; message: string; requestId?: number }
+  /** `measureNoise` finished. `spectrum` and `frames` are transferred. */
+  | { type: "noise"; requestId: number; spectrum: Float32Array; rms: number; frames: Float32Array; n: number }
+  /** Latest pitch-probe window. */
+  | { type: "pitch"; hz: number | null; confidence: number; rms: number; timeMs: number }
+  /** The segmenter is armed. */
+  | { type: "calibration.armed"; requestId: number }
+  /** One captured pluck. The worker disarms after this message. */
+  | {
+      type: "calibration.pluck";
+      requestId: number;
+      position: Position;
+      intensity: Intensity;
+      verdict: PluckVerdict;
+      reasons: string[];
+      quality: PluckQuality;
+      pcm: Int16Array;
+      onsetIndex: number;
+      sustainEndIndex: number;
+      attack: Float32Array;
+      attackCount: number;
+      sustain: Float32Array;
+      sustainCount: number;
+      featureFingerprint: string;
+    }
+  /** `extractFromAudio` finished. */
+  | {
+      type: "extracted";
+      requestId: number;
+      items: Array<{
+        pluckId: string;
+        attack: Float32Array;
+        attackCount: number;
+        sustain: Float32Array;
+        sustainCount: number;
+        featureFingerprint: string;
+      }>;
+    }
+  /** `buildDictionary` progress. One step per noise frame. */
+  | { type: "buildProgress"; requestId: number; done: number; total: number }
+  /** `buildDictionary` finished. */
+  | { type: "dictionaryBuilt"; requestId: number; dictionary: CompiledDictionary; report: BuildReport };
 
 /** Worklet → worker, on the transferred capture port. `allocs` is the worklet's cumulative allocation count. */
 export type PcmChunkMessage = {
