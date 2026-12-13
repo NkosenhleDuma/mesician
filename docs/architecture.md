@@ -19,6 +19,7 @@
 | Renderer | `src/components/practice/HighwayCanvas.tsx` |
 | Scoring (MVP) | `src/lib/scoring/*` (pitch estimate + hit window) |
 | Calibration | `src/lib/calibration/storage.ts` (localStorage latency) |
+| NNLS guitar detector (planned) | Step-by-step plans in [`docs/nnls/`](nnls/README.md) (Phase 0 + M0–M4). Feature-flagged playground at `/dev/detector/nnls`; no gameplay integration until M4 gates pass. |
 
 ## Storage layout (MinIO)
 

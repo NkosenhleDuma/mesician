@@ -86,6 +86,15 @@ function yinPitch(buf: Float32Array, sampleRate: number): { hz: number; confiden
   return { hz, confidence };
 }
 
+/** RMS-gated YIN. `confidence` is `1 - cmndf` at the chosen lag. */
+export function detectPitchHz(
+  pcm: Float32Array,
+  sampleRate: number,
+): { hz: number; confidence: number } | null {
+  if (computeRms(pcm) < MIN_RMS) return null;
+  return yinPitch(pcm, sampleRate);
+}
+
 export function detectPitchFromPcm(
   pcm: Float32Array,
   sampleRate: number,

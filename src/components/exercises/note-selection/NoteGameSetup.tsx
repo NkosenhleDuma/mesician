@@ -7,6 +7,8 @@ import {
   getStoredNoteGameConfig,
   setStoredNoteGameConfig,
 } from "@/lib/exercises/note-selection/storage";
+import type { AudioDiagnosticsSnapshot } from "@/components/audio/AudioDiagnostics";
+import { AudioDiagnostics } from "@/components/audio/AudioDiagnostics";
 import type { NoteGameSessionConfig } from "@/lib/exercises/note-selection/types";
 import { useState } from "react";
 
@@ -16,6 +18,9 @@ export type NoteGameSetupProps = {
   micError: string | null;
   isStarting?: boolean;
   onRequestMic: () => void;
+  showDiagnostics?: boolean;
+  diagnostics?: AudioDiagnosticsSnapshot;
+  onShowDiagnostics?: () => void;
 };
 
 function durationLabel(sec: number): string {
@@ -31,6 +36,9 @@ export function NoteGameSetup({
   micError,
   isStarting = false,
   onRequestMic,
+  showDiagnostics = false,
+  diagnostics,
+  onShowDiagnostics,
 }: NoteGameSetupProps) {
   const [config, setConfig] = useState<NoteGameSessionConfig>(() => getStoredNoteGameConfig());
 
@@ -213,6 +221,15 @@ export function NoteGameSetup({
           Reset defaults
         </button>
       </div>
+
+      <button
+        type="button"
+        onClick={onShowDiagnostics}
+        className="text-xs text-zinc-500 underline hover:text-zinc-300"
+      >
+        Audio diagnostics
+      </button>
+      {showDiagnostics && diagnostics ? <AudioDiagnostics snapshot={diagnostics} /> : null}
     </div>
   );
 }

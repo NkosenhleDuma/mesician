@@ -12,6 +12,7 @@ import { setWasmPaths } from "@tensorflow/tfjs-backend-wasm";
 
 import type {
   BpInferRequest,
+  BpInitStage,
   BpWorkerInbound,
   BpWorkerOutbound,
   DetectedNote,
@@ -19,6 +20,30 @@ import type {
 } from "./types";
 
 let basicPitchReady: BasicPitch | null = null;
+let initStage: BpInitStage | undefined;
+
+function post(message: BpWorkerOutbound): void {
+  self.postMessage(message);
+}
+
+function postProgress(stage: BpInitStage, detail?: string): void {
+  initStage = stage;
+  post(detail !== undefined ? { type: "progress", stage, detail } : { type: "progress", stage });
+}
+
+self.addEventListener("unhandledrejection", (ev: PromiseRejectionEvent) => {
+  const reason: unknown = ev.reason;
+  const message = reason instanceof Error ? reason.message : String(reason);
+  post({ type: "error", message, stage: initStage });
+});
+
+async function tryBackend(name: string): Promise<boolean> {
+  try {
+    return await tf.setBackend(name);
+  } catch {
+    return false;
+  }
+}
 
 function nowMs(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function"
@@ -82,23 +107,29 @@ function filterTailNotes(
 async function ensureModel(message: Extract<BpWorkerInbound, { type: "init" }>) {
   const { wasmBaseUrl, preferBackend } = message;
   const base = wasmBaseUrl.endsWith("/") ? wasmBaseUrl : `${wasmBaseUrl}/`;
+
+  // Select a backend before tf.ready(). Calling ready() first initialises the
+  // highest-priority backend (WebGL via OffscreenCanvas), which can hang in a worker.
+  postProgress("set-wasm-paths");
   setWasmPaths(base);
 
-  await tf.ready();
+  postProgress("backend");
+  let ok = false;
   if (preferBackend === "wasm") {
-    await tf.setBackend("wasm").catch(async () => {
-      await tf.setBackend("cpu");
-    });
+    ok = await tryBackend("wasm");
   } else {
-    await tf.setBackend("webgl").catch(async () => {
-      await tf.setBackend("wasm").catch(async () => {
-        await tf.setBackend("cpu");
-      });
-    });
+    ok = (await tryBackend("webgl")) || (await tryBackend("wasm"));
   }
+  if (!ok) ok = await tryBackend("cpu");
+  if (!ok) throw new Error("no tfjs backend available");
 
+  await tf.ready();
+
+  postProgress("model-fetch", tf.getBackend());
   basicPitchReady = new BasicPitch(message.modelUrl);
   await basicPitchReady.model;
+  postProgress("model-ready");
+  post({ type: "ready", backend: tf.getBackend() });
 }
 
 async function runInferAsync(payload: Omit<BpInferRequest, "type">): Promise<BpInferResponseComputed> {
@@ -174,7 +205,6 @@ self.onmessage = async (ev: MessageEvent<BpWorkerInbound>) => {
   try {
     if (d?.type === "init") {
       await ensureModel(d);
-      self.postMessage({ type: "ready" } satisfies BpWorkerOutbound);
       return;
     }
     if (d?.type === "infer") {
@@ -190,6 +220,6 @@ self.onmessage = async (ev: MessageEvent<BpWorkerInbound>) => {
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    self.postMessage({ type: "error", message } satisfies BpWorkerOutbound);
+    post({ type: "error", message, stage: initStage });
   }
 };

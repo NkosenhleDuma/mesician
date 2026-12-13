@@ -41,9 +41,12 @@ export type BpWorkerInbound =
   | { type: "init"; modelUrl: string; wasmBaseUrl: string; preferBackend: "wasm" | "webgl" }
   | BpInferRequest;
 
+export type BpInitStage = "set-wasm-paths" | "backend" | "model-fetch" | "model-ready";
+
 export type BpWorkerOutbound =
-  | { type: "ready" }
-  | { type: "error"; message: string }
+  | { type: "progress"; stage: BpInitStage; detail?: string }
+  | { type: "ready"; backend: string }
+  | { type: "error"; message: string; stage?: BpInitStage }
   | BpInferResponse;
 
 export type StabilizerNoteOn = {

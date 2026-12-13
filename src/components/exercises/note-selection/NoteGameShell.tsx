@@ -27,12 +27,22 @@ async function fetchHistory(): Promise<HistorySession[]> {
 }
 
 export function NoteGameShell() {
-  const { state, micError, startSession, stopSession, initDetector } = useNoteGame();
+  const { state, micError, detectorStatus, diagnostics, startSession, stopSession, initDetector } =
+    useNoteGame();
   const [screen, setScreen] = useState<Screen>("setup");
   const [lastResult, setLastResult] = useState<NoteGameSessionResult | null>(null);
   const [history, setHistory] = useState<HistorySession[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
+  const [diagRequested, setDiagRequested] = useState(false);
+  const [audioDebug, setAudioDebug] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    setAudioDebug(params.get("audioDebug") === "1");
+  }, []);
+
+  const showDiagnostics = audioDebug || diagRequested || Boolean(micError);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -82,7 +92,16 @@ export function NoteGameShell() {
   };
 
   if (screen === "play" && state.gameState !== "finished") {
-    return <NoteGamePlay state={state} onStop={handleStop} />;
+    return (
+      <NoteGamePlay
+        state={state}
+        onStop={handleStop}
+        detectorStatus={detectorStatus}
+        onRetryDetector={() => void initDetector()}
+        showDiagnostics={showDiagnostics}
+        diagnostics={diagnostics}
+      />
+    );
   }
 
   if (screen === "results" && lastResult) {
@@ -112,6 +131,9 @@ export function NoteGameShell() {
       micError={micError}
       isStarting={isStarting}
       onRequestMic={() => void initDetector()}
+      showDiagnostics={showDiagnostics}
+      diagnostics={diagnostics}
+      onShowDiagnostics={() => setDiagRequested(true)}
     />
   );
 }
