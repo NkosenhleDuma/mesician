@@ -1,6 +1,6 @@
 # M1B — NNLS Solvers: TypeScript, Rust/WASM (scalar + SIMD), Fixtures, Parity and Benchmarks
 
-Status: Not started
+Status: Desktop recorded. wasm-simd p95 is 0.438 ms at K = 264 on an i7-9700K (target ≤ 1.5 ms). Android phone numbers are still a manual pass.
 Last updated: 2026-12-13
 Links: [README](README.md) · [Requirements draft](requirements_draft.md) §4 · Previous: [M1A](m1a_implementation_plan.md) · Next: [M2A](m2a_implementation_plan.md)
 
@@ -390,7 +390,18 @@ export async function createBestSolver(opts: { wasmBaseUrl: string; preferred: S
 
 | Device | Browser | Backend | K | p50 | p95 | p99 | maxIter % | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | | |
+| i7-9700K desktop | Node 24.11.0 | wasm-simd | 264 | 0.361 | 0.438 | 0.501 | 0.1 | CLI, F = 1479, 2000 frames, default solver config. Target ≤ 1.5 ms met. |
+| i7-9700K desktop | Node 24.11.0 | wasm-scalar | 264 | 0.635 | 0.709 | 0.754 | 0.1 | Same run. |
+| i7-9700K desktop | Node 24.11.0 | ts | 264 | 0.399 | 0.512 | 0.661 | 0.1 | Same run. |
+| i7-9700K desktop | Node 24.11.0 | wasm-simd | 300 | 0.408 | 0.491 | 0.558 | 0.3 | Same run. |
+| i7-9700K desktop | Node 24.11.0 | wasm-scalar | 300 | 0.723 | 0.810 | 0.858 | 0.3 | Same run. |
+| i7-9700K desktop | Node 24.11.0 | ts | 300 | 0.618 | 0.749 | 0.851 | 0.3 | Same run. |
+| Android phone | Chrome | | | | | | | Not run. |
+| Android phone | installed PWA | | | | | | | Not run. |
+
+`DEFAULT_SOLVER_CONFIG` is unchanged. The desktop wasm-simd target is met, so no sweep or dictionary cut is proposed.
+
+Fixture and parity runs use `maxSweeps: 8000` (the spec's 2000 stops the cosine-0.999 case before the 1e-4 reconstruction tolerance). `rank_deficient` is stored as 60×100 so K > F. `guitar_sized` adds 1e-3 noise so the objective is not ~1e-16. The reported objective is the definition `½‖Ah−b‖² + λ‖h‖₁`. The cancelled form `½‖b‖² − h·q + ½h·Gh` misses 1e-4 when the SIMD dot for `q` is f32 and the residual is ~1e-4.
 
 ## 10. Risks and gotchas
 

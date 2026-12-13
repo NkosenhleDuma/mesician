@@ -23,9 +23,9 @@ export class AudioInputError extends Error {
 }
 
 export type OpenAudioInputOptions = {
-  /** Reserved for later device selection. */
+  /** Exact device id. If it is missing, this throws `not-found` and does not switch devices. */
   deviceId?: string;
-  /** Reserved for later channel selection. Default 1. */
+  /** Requested as `{ ideal }`. Default 1. */
   channelCount?: number;
   /** Default `"interactive"`. */
   latencyHint?: AudioContextLatencyCategory;
@@ -181,20 +181,26 @@ async function finishOpen(ctx: AudioContext, opts: OpenAudioInputOptions): Promi
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
-      channelCount,
+      channelCount: { ideal: channelCount },
     };
     if (deviceId) audio.deviceId = { exact: deviceId };
 
     try {
       stream = await requestStream({ audio }, gumTimeout);
     } catch (err) {
-      if (errorName(err) !== "OverconstrainedError") throw asAudioInputError(err);
+      const name = errorName(err);
+      if (deviceId && (name === "OverconstrainedError" || name === "NotFoundError")) {
+        throw new AudioInputError(
+          "get-user-media",
+          "not-found",
+          "Saved input is unavailable. Pick a device again.",
+          err,
+        );
+      }
+      if (name !== "OverconstrainedError") throw asAudioInputError(err);
       warnings.push("Microphone opened with relaxed constraints after OverconstrainedError.");
-      const relaxed: MediaStreamConstraints = {
-        audio: deviceId ? { deviceId: { exact: deviceId } } : true,
-      };
       try {
-        stream = await requestStream(relaxed, gumTimeout);
+        stream = await requestStream({ audio: true }, gumTimeout);
       } catch (retryErr) {
         throw asAudioInputError(retryErr);
       }

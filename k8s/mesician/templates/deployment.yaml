@@ -37,6 +37,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.mesician.existingSecret }}
                   key: DATABASE_URL
+            - name: NEXT_PUBLIC_ENABLE_NNLS_PLAYGROUND
+              value: {{ .Values.mesician.nnlsPlayground.enabled | quote }}
             - name: JWT_SECRET
               valueFrom:
                 secretKeyRef:

@@ -1,6 +1,6 @@
 # M1A — Streaming Capture, DSP Front-end and Detection Worker
 
-Status: Not started
+Status: Implemented — device checks not run
 Last updated: 2026-12-13
 Links: [README](README.md) · [Requirements draft](requirements_draft.md) §3 · Previous: [M0](m0_implementation_plan.md), [Phase 0](phase0_implementation_plan.md) · Next: [M1B](m1b_implementation_plan.md)
 
@@ -494,7 +494,7 @@ Follow the Phase 0 init pattern: a single init promise, a timeout, and terminate
 
 - Desktop browser / CPU / sample rate / feature p95:
 - Android device / Chrome version / iRig model / sample rate / channelCount reported / feature p95:
-- Notes:
+- Notes: `npm run lint`, `npx tsc --noEmit`, `npm run test` (75 passed), and `npm run build` succeeded. A headless Chromium session on localhost imported a 1 s, 22 050 Hz WAV and the panel reported 36 frames in 24 ms. Desktop mic and Android iRig were not measured.
 
 ## 10. Risks and gotchas
 

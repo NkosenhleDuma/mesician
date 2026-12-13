@@ -57,3 +57,8 @@ override.tf.json
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# rust build output and local benchmark reports
+/target/
+/wasm/nnls/target/
+/reports/

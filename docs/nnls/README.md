@@ -32,7 +32,7 @@ This folder holds the step-by-step implementation plans for Mesician's **calibra
 | Phase | Doc | Status |
 | --- | --- | --- |
 | Phase 0 — Android note-game hang | [phase0](phase0_implementation_plan.md) | Not started |
-| M0 — Foundation | [m0](m0_implementation_plan.md) | Not started |
+| M0 — Foundation | [m0](m0_implementation_plan.md) | Done |
 | M1A — Capture, DSP, worker | [m1a](m1a_implementation_plan.md) | Not started |
 | M1B — Solvers (TS + WASM) | [m1b](m1b_implementation_plan.md) | Not started |
 | M2A — Profiles + calibration back end | [m2a](m2a_implementation_plan.md) | Not started |

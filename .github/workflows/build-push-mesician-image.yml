@@ -17,15 +17,23 @@ jobs:
   build-push:
     runs-on: ubuntu-latest
     if: ${{ github.event.repository.fork == false }}
+    outputs:
+      image: ${{ steps.image.outputs.repo }}:${{ steps.image.outputs.tag }}
+      tag: ${{ steps.image.outputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Set image coordinates and UTC tag
+        id: image
         run: |
           owner_lc=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
-          echo "IMAGE_REPO=ghcr.io/${owner_lc}/mesician" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+          image_repo="ghcr.io/${owner_lc}/mesician"
+          image_tag="$(date -u +%Y%m%d-%H%M)"
+          echo "IMAGE_REPO=${image_repo}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${image_tag}" >> "$GITHUB_ENV"
+          echo "repo=${image_repo}" >> "$GITHUB_OUTPUT"
+          echo "tag=${image_tag}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -50,3 +58,11 @@ jobs:
           tags: |
             ${{ env.IMAGE_REPO }}:${{ env.IMAGE_TAG }}
             ${{ env.IMAGE_REPO }}:latest
+
+      - name: Publish image tag
+        run: |
+          echo "### Image" >> "$GITHUB_STEP_SUMMARY"
+          echo '`${{ steps.image.outputs.repo }}:${{ steps.image.outputs.tag }}`' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Also pushed as \`:latest\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Image tag::${{ steps.image.outputs.repo }}:${{ steps.image.outputs.tag }}"

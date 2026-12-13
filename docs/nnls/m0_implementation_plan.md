@@ -1,6 +1,6 @@
 # M0 — Foundation (tests, flag, routes, shared types and config)
 
-Status: Not started
+Status: Done
 Last updated: 2026-12-13
 Links: [README](README.md) · [Requirements draft](requirements_draft.md) · Previous: [Phase 0](phase0_implementation_plan.md) (independent) · Next: [M1A](m1a_implementation_plan.md)
 
@@ -67,13 +67,15 @@ export default async function NoteSelectionPage() {
 - `vitest.config.ts`:
 
 ```ts
-import { defineConfig } from "vitest/config";
 import path from "node:path";
+import { defineConfig } from "vitest/config";
 export default defineConfig({
-  resolve: { alias: { "@": path.resolve(__dirname, "src") } },
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
   test: { environment: "node", include: ["src/**/*.test.ts", "scripts/**/*.test.ts"], testTimeout: 20_000 },
 });
 ```
+
+`import.meta.dirname` is the config file's directory. This repo's `tsconfig` uses `module: esnext`, which does not define a global `__dirname`.
 
 - Test file convention: co-located `*.test.ts` next to the module (for example `src/lib/audio-detection/shared/tuning.test.ts`). Fixtures live in `__fixtures__/` directories.
 
@@ -278,37 +280,37 @@ Phase 0 shipped before Vitest existed. When M0-01 lands, add these tests (there 
 - `src/lib/audio/open-audio-input.test.ts` — `withTimeout` resolves, rejects with the original error, and times out as an `AudioInputError` whose `stage` is the stage passed in. `describeAudioInputError` maps each code, including the getUserMedia timeout copy: "Microphone permission prompt timed out — tap Retry and allow the mic."
 - `src/lib/exercises/note-selection/mono-pitch-fallback.test.ts` — drive `MonoPitchFallbackDetector` with a fake `requestPcmTail` and synthetic sine PCM. A sustained note emits one `NoteOnEvent`. After RMS falls below half that note's peak, the same pitch can emit again. A pitch change emits without waiting for that RMS drop.
 
-- [ ] **M0-01 Vitest setup**
+- [x] **M0-01 Vitest setup**
   - Files: `package.json`, `vitest.config.ts`, `src/lib/audio-detection/shared/sanity.test.ts` (delete after M0-06 if redundant)
   - Steps: install `vitest`, add the scripts and config (5.1).
   - Done when: `npm run test` runs and passes a trivial test that imports through the `@/` alias.
   - Tests: the sanity test.
-- [ ] **M0-02 Storage dependencies**
+- [x] **M0-02 Storage dependencies**
   - Files: `package.json`
   - Steps: `npm i idb` and `npm i -D fake-indexeddb`.
   - Done when: both resolve. `npm run build` still passes.
   - Tests: none.
-- [ ] **M0-03 Feature flag**
+- [x] **M0-03 Feature flag**
   - Files: `.env.example`, `src/lib/audio-detection/shared/flags.ts`
   - Steps: 5.2. Document that the flag needs a rebuild (it's inlined at build time).
   - Done when: the helper returns true only for `"1"`.
   - Tests: `flags.test.ts` with `vi.stubEnv`.
-- [ ] **M0-04 Gated route skeletons**
+- [x] **M0-04 Gated route skeletons**
   - Files: the three `page.tsx` files and the optional `layout.tsx` under `src/app/dev/detector/nnls/`
   - Steps: 5.2.
   - Done when: with the flag off, every route returns 404. With the flag on and logged out, it redirects to `/login`. Logged in, the placeholder renders. Nothing links to them from `Nav.tsx`.
   - Tests: manual in `npm run dev`.
-- [ ] **M0-05 Shared types**
+- [x] **M0-05 Shared types**
   - Files: `src/lib/audio-detection/shared/types.ts`
   - Steps: 5.3 verbatim (add JSDoc).
   - Done when: tsc passes.
   - Tests: none (types only).
-- [ ] **M0-06 Config schemas**
+- [x] **M0-06 Config schemas**
   - Files: `src/lib/audio-detection/shared/config.ts`, `config.test.ts`
   - Steps: 5.4. Implement `mergeDetectorConfig` with deep-partial merge plus validation.
   - Done when: every default parses. Invalid values (`exitScore >= enterScore`, `fMaxHz > 11025`) throw.
   - Tests: defaults parse, merge overrides one field, the invalid cases throw.
-- [ ] **M0-07 Tuning helpers**
+- [x] **M0-07 Tuning helpers**
   - Files: `src/lib/audio-detection/shared/tuning.ts`, `tuning.test.ts`
   - Steps: 5.5.
   - Done when: the tests pass.
@@ -319,12 +321,12 @@ Phase 0 shipped before Vitest existed. When M0-01 lands, add these tests (there 
     - `positionKey`/`parsePositionKey` round-trip
     - `presetToOpenMidi("drop-d")[0] === 38`
     - `noteName(40) === "E2"`
-- [ ] **M0-08 Fingerprint**
+- [x] **M0-08 Fingerprint**
   - Files: `src/lib/audio-detection/shared/fingerprint.ts`, `fingerprint.test.ts`
   - Steps: 5.6.
   - Done when: the defaults give `{binLo:8, binHi:1486, F:1479}`. The same config gives the same fingerprint. Changing `hop` does **not** change it (the draft allows hop changes without a rebuild, because each frame's features are identical). Changing `representation`, `fftSize`, `fMinHz`, `weighting` or `highpassHz` does change it. Key order doesn't matter.
   - Tests: as listed.
-- [ ] **M0-09 Docs/status**
+- [x] **M0-09 Docs/status**
   - Files: `docs/nnls/README.md` (status board), this doc
   - Steps: mark M0 Done. Note any deviations.
   - Done when: the docs are updated.
@@ -345,11 +347,19 @@ Phase 0 shipped before Vitest existed. When M0-01 lands, add these tests (there 
 - **`process.env.NEXT_PUBLIC_*` in client code is replaced at build time.** In server components it's read at runtime. The helper works in both, but the flag must be set at **build** time for the deployed image.
 - **Don't put browser-only APIs** (`window`, `AudioContext`) in `shared/`. It must stay importable from Node tests and the worker.
 
-## 10. Handoff
+## 10. Deviations
+
+- Vitest's config uses `import.meta.dirname` (see 5.1). The M0-01 sanity test was removed once `config.test.ts` imported through `@/`.
+- `FeatureConfigSchema` refines `fMinHz < fMaxHz < analysisRate / 2`, and `featureBinRange` throws on the same inequality. `TrackerConfigSchema` refines `exitScore < enterScore`. Frame counts, `maxSweeps`, and `maxPositions` are integers. Other numeric fields stay unbounded except where 5.4 states a range.
+- `fnv1a32` is FNV-1a 32-bit over UTF-8 bytes (offset `0x811c9dc5`, prime `0x01000193`), returned as 8 lowercase hex characters.
+- `src/app/dev/detector/nnls/layout.tsx` applies the same flag and auth gate as the pages, so the sub-nav is not rendered on the 404. Calibrate and refresh placeholders say they are coming in M2B.
+- Phase 0's deferred tests landed with the runner: `src/lib/audio/open-audio-input.test.ts` and `src/lib/exercises/note-selection/mono-pitch-fallback.test.ts`.
+
+## 11. Handoff
 
 - `shared/types.ts`: all types in 5.3 (canonical names).
 - `shared/types.ts` also exports `SolverBackendName`. `shared/config.ts` exports `DeepPartial`.
-- `shared/config.ts`: `FeatureConfig`, `SolverConfig`, `DecoderConfig`, `TrackerConfig`, `CalibrationConfig`, `DetectorConfig`, the `DEFAULT_*` objects, `mergeDetectorConfig`.
+- `shared/config.ts`: `FeatureConfig`, `SolverConfig`, `DecoderConfig`, `TrackerConfig`, `CalibrationConfig`, `DetectorConfig`, the `DEFAULT_*` objects, `parseFeatureConfig`, `parseSolverConfig`, `parseDecoderConfig`, `parseTrackerConfig`, `parseCalibrationConfig`, `mergeDetectorConfig`.
 - `shared/tuning.ts`: `STANDARD_OPEN_MIDI`, `midiAt`, `positionsForProfile`, `positionKey`, `parsePositionKey`, `noteName`, `midiToHz`, `presetToOpenMidi`, `defaultProfileStrings`, `stringIndexLowToHigh`, `openMidi`.
 - `shared/fingerprint.ts`: `featureBinRange`, `featureFingerprint`, `canonicalFeatureJson`, `fnv1a32`.
 - `shared/flags.ts`: `isNnlsPlaygroundEnabled`.
