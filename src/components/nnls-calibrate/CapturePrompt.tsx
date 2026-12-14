@@ -1,7 +1,7 @@
 "use client";
 
 import { reasonTexts } from "./reasonText";
-import type { LoopPhase, Slot } from "@/lib/audio-detection/calibration/wizard-state";
+import type { LoopPhase, Slot, WizardState } from "@/lib/audio-detection/calibration/wizard-state";
 
 export function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));
@@ -43,11 +43,7 @@ export function CapturePrompt({
   noteLabel: string;
   hz: number | null;
   phase: LoopPhase;
-  last?: {
-    verdict: "accept" | "flag" | "reject";
-    reasons: string[];
-    gauge?: { sustainMs: number; sustainRms: number; envelope: number[] };
-  };
+  last?: WizardState["last"];
   slotsDone: number;
   slotsTotal: number;
   activeMs: number;
