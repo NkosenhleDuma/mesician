@@ -20,11 +20,18 @@ export function replayDecisionOutcome(
 
   const ev = expectedSnapshotToChartEvent(decision.expectedEvent);
 
-  if (decision.trace?.kind === "bp") {
+  const evidenceMidis =
+    decision.trace?.kind === "bp"
+      ? decision.trace.evidenceMidis
+      : decision.trace?.kind === "nnls"
+        ? decision.trace.notes.map((note) => note.midi)
+        : null;
+
+  if (evidenceMidis) {
     const r = scoreBpOnsetAgainstEvent(
       ev,
       decision.songTimeSec,
-      new Set(decision.trace.evidenceMidis.map((m) => Math.round(m))),
+      new Set(evidenceMidis.map((m) => Math.round(m))),
       inputLatencyMs,
       tuning,
     );
@@ -57,6 +64,6 @@ export function replayDecisionOutcome(
 
 export function isReplayableDecision(d: DebugDecision): boolean {
   if (!d.expectedEvent) return false;
-  if (d.trace?.kind === "bp") return true;
+  if (d.trace?.kind === "bp" || d.trace?.kind === "nnls") return true;
   return d.spectrum.length > 0 && d.waveSnippet.length > 0;
 }

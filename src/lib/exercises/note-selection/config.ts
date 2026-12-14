@@ -12,6 +12,9 @@ export const NOTE_GAME_CONFIG = {
 
   revealDurationMs: 1200,
 
+  /** Blank pause between notes. Nothing is shown and nothing is scored. */
+  gapMs: 1000,
+
   duplicateInputGuardMs: 150,
 
   recentHistorySize: 8,

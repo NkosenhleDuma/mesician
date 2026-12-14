@@ -11,7 +11,14 @@ export type ChallengeDisplayProps = {
   challengeRemainingMs: number;
   difficulty: DifficultyId;
   feedback: "correct" | "incorrect" | "timeout" | null;
+  /** Dead gap: no target, no ring. */
+  blank?: boolean;
+  /** Ring drains across the scoring window. */
+  showRing?: boolean;
 };
+
+const RING_R = 46;
+const RING_C = 2 * Math.PI * RING_R;
 
 export function ChallengeDisplay({
   displayName,
@@ -21,11 +28,11 @@ export function ChallengeDisplay({
   challengeRemainingMs,
   difficulty,
   feedback,
+  blank = false,
+  showRing = false,
 }: ChallengeDisplayProps) {
   const answerWindowMs = getDifficulty(difficulty).answerWindowMs;
   const ratio = Math.max(0, Math.min(1, challengeRemainingMs / answerWindowMs));
-  const dots = 5;
-  const filled = Math.ceil(ratio * dots);
 
   const feedbackClass =
     feedback === "correct"
@@ -36,21 +43,38 @@ export function ChallengeDisplay({
           ? "text-amber-400"
           : "text-white";
 
+  if (blank) {
+    return <div className="h-[13.75rem]" aria-hidden="true" />;
+  }
+
+  const note = feedback === "timeout" ? "Timeout" : displayName;
+
   return (
     <div className="text-center space-y-3">
       <div className="text-xs uppercase tracking-widest text-zinc-500">Find</div>
-      <div className={`text-6xl sm:text-7xl font-bold tracking-tight ${feedbackClass}`}>
-        {feedback === "timeout" ? "Timeout" : displayName}
-      </div>
-      <div className="flex justify-center gap-1.5">
-        {Array.from({ length: dots }).map((_, i) => (
-          <span
-            key={i}
-            className={`h-2.5 w-2.5 rounded-full ${
-              i < filled ? "bg-sky-400" : "bg-zinc-700"
-            }`}
-          />
-        ))}
+      <div className="relative mx-auto flex h-40 w-40 items-center justify-center">
+        {showRing ? (
+          <svg
+            className="absolute inset-0 h-full w-full -rotate-90"
+            viewBox="0 0 100 100"
+            aria-hidden="true"
+          >
+            <circle cx="50" cy="50" r={RING_R} fill="none" stroke="currentColor" strokeWidth="3" className="text-zinc-800" />
+            <circle
+              cx="50"
+              cy="50"
+              r={RING_R}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="3"
+              strokeLinecap="round"
+              className="text-sky-400"
+              strokeDasharray={RING_C}
+              strokeDashoffset={RING_C * (1 - ratio)}
+            />
+          </svg>
+        ) : null}
+        <div className={`text-5xl sm:text-6xl font-bold tracking-tight ${feedbackClass}`}>{note}</div>
       </div>
       <div className="text-sm text-zinc-400">
         {modeLabel}

@@ -3,7 +3,7 @@ import { DEFAULT_DETECTOR_CONFIG } from "@/lib/audio-detection/shared/config";
 import type { ProfileRepository } from "@/lib/audio-detection/profiles/repository";
 import { NnlsDetector } from "@/lib/audio-detection/detector/nnls-detector";
 import { DetectorError } from "@/lib/audio-detection/detector/detector";
-import type { DetectorNote } from "@/lib/audio-detection/shared/types";
+import type { DetectorNote, PositionStatus } from "@/lib/audio-detection/shared/types";
 import {
   cosineTail,
   displayedMatchScore,
@@ -11,6 +11,15 @@ import {
   sustainDisplayFactor,
 } from "@/lib/audio-detection/nnls/sustain-display";
 import { loadPitchDetectionConfig } from "@/config/pitchDetection.config";
+
+export type NnlsDebugNote = {
+  midi: number;
+  score: number;
+  positionStatus: PositionStatus;
+  /** Set only when the position is verified. */
+  string?: number;
+  fret?: number;
+};
 
 export type EvidenceNote = {
   pitchMidi: number;
@@ -114,26 +123,53 @@ export class NnlsEvidenceLedger implements PitchEvidenceSource {
     const now = this.lastTimeMs;
     const notes: EvidenceNote[] = [];
     for (const note of this.open.values()) {
-      const key = note.position ? `${note.position.string}:${note.position.fret}` : null;
-      const envelope = key ? this.envelopes.get(key) : undefined;
-      const similarity = envelope && envelope.length > 0 ? cosineTail(this.rmsRing, envelope) : null;
-      const factor = sustainDisplayFactor({
-        ageMs: now - note.startMs,
-        sustainShare: note.sustainShare ?? null,
-        envelopeSimilarity: similarity,
-      });
       const row: EvidenceNote = {
         pitchMidi: Math.round(note.pitchMidi),
         mergedStartMs: note.startMs,
         mergedEndMs: now,
         maxAmplitude: note.amplitude ?? 0,
-        confidenceEma: displayedMatchScore(note.matchScore ?? 0, factor),
+        confidenceEma: this.displayScore(note, now),
       };
       if (note.position) row.position = { string: note.position.string, fret: note.position.fret };
       notes.push(row);
     }
     notes.sort((a, b) => b.confidenceEma - a.confidenceEma || a.pitchMidi - b.pitchMidi);
     return notes;
+  }
+
+  /** Notes overlapping an onset, for the practice debug trace. */
+  snapshotDebugNotes(anchorCtxMs: number): NnlsDebugNote[] {
+    const hw = loadPitchDetectionConfig().bpPitchEvidenceWindowMs;
+    const now = this.lastTimeMs;
+    const notes: NnlsDebugNote[] = [];
+    for (const note of this.open.values()) {
+      const end = note.endMs ?? now;
+      if (!(anchorCtxMs + hw >= note.startMs && anchorCtxMs - hw <= end)) continue;
+      const row: NnlsDebugNote = {
+        midi: Math.round(note.pitchMidi),
+        score: this.displayScore(note, now),
+        positionStatus: note.positionStatus,
+      };
+      if (note.positionStatus === "verified" && note.position) {
+        row.string = note.position.string;
+        row.fret = note.position.fret;
+      }
+      notes.push(row);
+    }
+    notes.sort((a, b) => b.score - a.score || a.midi - b.midi);
+    return notes;
+  }
+
+  private displayScore(note: DetectorNote, now: number): number {
+    const key = note.position ? `${note.position.string}:${note.position.fret}` : null;
+    const envelope = key ? this.envelopes.get(key) : undefined;
+    const similarity = envelope && envelope.length > 0 ? cosineTail(this.rmsRing, envelope) : null;
+    const factor = sustainDisplayFactor({
+      ageMs: now - note.startMs,
+      sustainShare: note.sustainShare ?? null,
+      envelopeSimilarity: similarity,
+    });
+    return displayedMatchScore(note.matchScore ?? 0, factor);
   }
 
   midisEvidenceAt(anchorCtxMs: number): Set<number> {

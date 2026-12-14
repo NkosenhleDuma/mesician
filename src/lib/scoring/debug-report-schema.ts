@@ -94,6 +94,18 @@ export const debugDecisionSchema = z.object({
         dominantMidi: z.number().nullable(),
         stabilizerDroppedMidis: z.array(z.number()).optional(),
       }),
+      z.object({
+        kind: z.literal("nnls"),
+        notes: z.array(
+          z.object({
+            midi: z.number(),
+            score: z.number(),
+            positionStatus: z.enum(["verified", "unverified", "unsupported"]),
+            string: z.number().int().optional(),
+            fret: z.number().int().optional(),
+          }),
+        ),
+      }),
     ])
     .nullable(),
   spectrum: z.array(z.number()),

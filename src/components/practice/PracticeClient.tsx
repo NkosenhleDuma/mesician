@@ -42,6 +42,7 @@ import {
   DebugCapture,
   type BpTraceSnapshot,
   type DebugReportFlushReason,
+  type NnlsTraceSnapshot,
   type ExpectedEventSnapshot,
   type MonoTraceSnapshot,
   type PolyTraceSnapshot,
@@ -68,6 +69,7 @@ import { PracticeControls, type ScoreSnap, type WrongNoteFlash } from "./Practic
 import { PracticeIntro } from "./PracticeIntro";
 import type { DetectionMetricsSnapshot } from "@/lib/detection/pitch-detection-metrics";
 import { LiveDetectionStrip } from "@/components/detection/DetectionReadout";
+import { LiveDetectionFretboard } from "@/components/detection/DetectionFretboard";
 import { BasicPitchDetector } from "@/lib/detection/basic-pitch-detector";
 import { SCORE_CAPTION } from "@/lib/detection/display-score";
 import { readDetectorRouting, resolveNnlsProfileId } from "@/lib/detection/detector-routing";
@@ -1207,13 +1209,16 @@ export function PracticeClient({
             break;
           }
         }
-        let traceSnap = buildTraceSnapshots(r);
+        let traceSnap: MonoTraceSnapshot | PolyTraceSnapshot | BpTraceSnapshot | NnlsTraceSnapshot | null =
+          buildTraceSnapshots(r);
         if (traceSnap?.kind === "bp" && !useFallback) {
-          const dropped =
-            evidenceRef.current === basicPitchDetectorRef.current
-              ? basicPitchDetectorRef.current?.stabilizerDroppedMidisAt(onsetCtxMs) ?? []
-              : [];
-          if (dropped.length) traceSnap = { ...traceSnap, stabilizerDroppedMidis: dropped };
+          const ledger = nnlsLedgerRef.current;
+          if (ledger && evidenceRef.current === ledger) {
+            traceSnap = { kind: "nnls", notes: ledger.snapshotDebugNotes(onsetCtxMs) };
+          } else {
+            const dropped = basicPitchDetectorRef.current?.stabilizerDroppedMidisAt(onsetCtxMs) ?? [];
+            if (dropped.length) traceSnap = { ...traceSnap, stabilizerDroppedMidis: dropped };
+          }
         }
         debugCaptureRef.current.push({
           songTimeSec: songTime,
@@ -1525,7 +1530,12 @@ export function PracticeClient({
         <MobilePlayShell
         banner={
           playAlong ? (
-            <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+            <div className="space-y-2">
+              <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+              {debugCaptureEnabled && scoreCaption === SCORE_CAPTION.nnls ? (
+                <LiveDetectionFretboard readRef={readNotesRef} />
+              ) : null}
+            </div>
           ) : null
         }
         highway={highwayMobile}
@@ -1622,7 +1632,14 @@ export function PracticeClient({
       </div>
 
       {playAlong ? (
-        <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
+          <div className="min-w-0 flex-1">
+            <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+          </div>
+          {debugCaptureEnabled && scoreCaption === SCORE_CAPTION.nnls ? (
+            <LiveDetectionFretboard readRef={readNotesRef} />
+          ) : null}
+        </div>
       ) : null}
       <div className="w-full min-w-0">{highwayDesktop}</div>
 

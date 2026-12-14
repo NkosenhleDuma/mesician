@@ -83,6 +83,10 @@ export function useNoteGame() {
   const readNotesRef = useRef<() => SoundingNote[]>(() => []);
   const pollRef = useRef<number | null>(null);
   const noteOnTrackerRef = useRef(new NoteOnTracker());
+  const armedChallengeIdRef = useRef<string | null>(null);
+  const lastActiveMidisRef = useRef<number[]>([]);
+  /** YIN pitch held when the answer window opened. Ignored until that hold ends. */
+  const yinSuppressRef = useRef<number | null>(null);
   const lastResultRef = useRef<NoteGameSessionResult | null>(null);
   const activeSourceRef = useRef<ActiveSource>("none");
   const suppressMidiRef = useRef<number | null>(null);
@@ -115,6 +119,10 @@ export function useNoteGame() {
     detectorRef.current?.dispose();
     detectorRef.current = null;
     readNotesRef.current = () => [];
+    noteOnTrackerRef.current.reset();
+    armedChallengeIdRef.current = null;
+    lastActiveMidisRef.current = [];
+    yinSuppressRef.current = null;
     captureRef.current?.disconnect();
     captureRef.current = null;
     const input = inputRef.current;
@@ -126,6 +134,15 @@ export function useNoteGame() {
 
   const startPolling = useCallback(() => {
     if (pollRef.current != null) return;
+
+    const armAnswerWindow = (engine: NoteGameEngine, midis: number[]) => {
+      const snap = engine.getState();
+      const id = snap.challengeState === "waiting" ? snap.currentChallenge?.id ?? null : null;
+      if (!id || id === armedChallengeIdRef.current) return;
+      armedChallengeIdRef.current = id;
+      noteOnTrackerRef.current.suppressUntilRelease(midis);
+      yinSuppressRef.current = activeSourceRef.current === "yin" ? (fallbackRef.current?.heldMidi ?? null) : null;
+    };
 
     const publishActive = (
       engine: NoteGameEngine,
@@ -146,6 +163,9 @@ export function useNoteGame() {
           if (note.position) sounding.position = note.position;
           return sounding;
         });
+      const midis = active.map((note) => Math.round(note.pitchMidi));
+      lastActiveMidisRef.current = midis;
+      armAnswerWindow(engine, midis);
       const nowMs = Date.now();
       const events = noteOnTrackerRef.current.poll(active, nowMs);
       for (const ev of events) {
@@ -161,8 +181,11 @@ export function useNoteGame() {
       const engine = engineRef.current;
       const source = activeSourceRef.current;
       if (source === "yin") {
-        const held = fallbackRef.current?.heldMidi;
+        const held = fallbackRef.current?.heldMidi ?? null;
         const score = fallbackRef.current?.heldScore ?? 0;
+        if (held == null) yinSuppressRef.current = null;
+        lastActiveMidisRef.current = held == null ? [] : [held];
+        if (engine) armAnswerWindow(engine, lastActiveMidisRef.current);
         readNotesRef.current = () =>
           held == null ? [] : [{ id: `yin-${held}`, pitchMidi: held, score }];
         return;
@@ -298,13 +321,28 @@ export function useNoteGame() {
 
       const fallback = new MonoPitchFallbackDetector(capture, (ev) => {
         if (activeSourceRef.current !== "yin") return;
-        engineRef.current?.handleDetectedNote(ev);
+        const engine = engineRef.current;
+        if (!engine) return;
+        const snap = engine.getState();
+        const id = snap.challengeState === "waiting" ? snap.currentChallenge?.id ?? null : null;
+        if (id && id !== armedChallengeIdRef.current) {
+          armedChallengeIdRef.current = id;
+          yinSuppressRef.current = fallbackRef.current?.heldMidi ?? null;
+          noteOnTrackerRef.current.suppressUntilRelease(
+            yinSuppressRef.current == null ? [] : [yinSuppressRef.current],
+          );
+        }
+        const heldNow = fallbackRef.current?.heldMidi ?? null;
+        if (heldNow == null) yinSuppressRef.current = null;
+        if (yinSuppressRef.current != null && ev.pitchMidi === yinSuppressRef.current) return;
+        engine.handleDetectedNote(ev);
       });
       fallbackRef.current = fallback;
       activeSourceRef.current = "yin";
       fallback.start();
 
       noteOnTrackerRef.current.reset();
+      armedChallengeIdRef.current = null;
       suppressMidiRef.current = null;
       setDetectorReady(true);
       startPolling();

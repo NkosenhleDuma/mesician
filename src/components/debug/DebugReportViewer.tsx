@@ -28,6 +28,7 @@ import {
   REPLAY_SAMPLE_RATE_FALLBACK,
   replayDecisionOutcome,
 } from "@/lib/scoring/debug-replay";
+import { DetectionFretboard } from "@/components/detection/DetectionFretboard";
 
 type Props = {
   songId: string;
@@ -55,6 +56,7 @@ function expectedMidisNonDead(
 
 function detectedMidisForPreview(d: DebugReportBody["decisions"][number]): number[] {
   if (d.trace?.kind === "bp") return [...d.trace.evidenceMidis];
+  if (d.trace?.kind === "nnls") return d.trace.notes.map((note) => note.midi);
   if (d.trace?.kind === "poly") return d.trace.perNote.map((p) => p.midi);
   if (d.trace?.kind === "mono" && d.trace.detectedMidi != null) return [Math.round(d.trace.detectedMidi)];
   if (d.detectedMidiGlob != null) return [Math.round(d.detectedMidiGlob)];
@@ -704,6 +706,32 @@ function DecisionCard({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+          {d.trace?.kind === "nnls" && (
+            <div className="mt-1 space-y-2 text-xs text-zinc-400">
+              <p className="text-zinc-500">NNLS</p>
+              <DetectionFretboard
+                marks={d.trace.notes.flatMap((note) =>
+                  note.positionStatus === "verified" && note.string != null && note.fret != null
+                    ? [{ string: note.string, fret: note.fret }]
+                    : [],
+                )}
+              />
+              <ul className="space-y-0.5">
+                {d.trace.notes.length === 0 ? (
+                  <li className="text-zinc-600">No notes</li>
+                ) : (
+                  d.trace.notes.map((note, index) => (
+                    <li key={`${index}-${note.midi}-${note.string ?? "x"}-${note.fret ?? "x"}`}>
+                      {midiLabel(note.midi)} ({note.midi}) · score {note.score.toFixed(2)}
+                      {note.positionStatus === "verified" && note.string != null && note.fret != null
+                        ? ` · ${note.string}:${note.fret}`
+                        : ` · ${note.positionStatus}`}
+                    </li>
+                  ))
+                )}
+              </ul>
             </div>
           )}
           {!d.trace && <p className="text-xs text-zinc-600">No trace</p>}

@@ -97,7 +97,7 @@ export type NoteGameSessionResult = {
 
 export type GameState = "idle" | "starting" | "active" | "revealing" | "paused" | "finished";
 
-export type ChallengeState = "waiting" | "correct" | "timeout";
+export type ChallengeState = "waiting" | "correct" | "timeout" | "gap";
 
 export type NoteOnEvent = {
   pitchMidi: number;

@@ -40,6 +40,20 @@ export type BpTraceSnapshot = {
   stabilizerDroppedMidis?: number[];
 };
 
+export type NnlsTraceNote = {
+  midi: number;
+  score: number;
+  positionStatus: "verified" | "unverified" | "unsupported";
+  /** Present when `positionStatus` is `"verified"`. */
+  string?: number;
+  fret?: number;
+};
+
+export type NnlsTraceSnapshot = {
+  kind: "nnls";
+  notes: NnlsTraceNote[];
+};
+
 export type MonoTraceSnapshot = {
   kind: "mono";
   yinHz: number | null;
@@ -83,7 +97,7 @@ export type DebugDecision = {
 
   candidates: CandidateSnapshot[];
 
-  trace: MonoTraceSnapshot | PolyTraceSnapshot | BpTraceSnapshot | null;
+  trace: MonoTraceSnapshot | PolyTraceSnapshot | BpTraceSnapshot | NnlsTraceSnapshot | null;
 
   /** Matches RECOGNITION_FFT_SIZE / 2 + 1 spectral magnitudes after strum aggregation */
   spectrum: number[];

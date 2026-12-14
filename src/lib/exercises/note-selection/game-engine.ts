@@ -237,7 +237,7 @@ export class NoteGameEngine {
       feedback: "correct",
     });
 
-    this.scheduleNextChallenge(400);
+    this.enterGap();
   }
 
   private handleTimeout(): void {
@@ -278,12 +278,13 @@ export class NoteGameEngine {
     });
 
     this.revealTimer = setTimeout(() => {
+      this.revealTimer = null;
+      if (this.state.gameState === "finished") return;
       if (this.state.sessionRemainingMs <= 0) {
         this.finishSession();
         return;
       }
-      this.setState({ gameState: "active" });
-      this.beginNextChallenge();
+      this.enterGap();
     }, revealDurationMs);
   }
 
@@ -318,14 +319,27 @@ export class NoteGameEngine {
     this.startChallengeTimer(answerWindowMs);
   }
 
-  private scheduleNextChallenge(delayMs: number): void {
+  /** Blank interval. The next target stays hidden, and detections are ignored. */
+  private enterGap(): void {
+    if (this.revealTimer) clearTimeout(this.revealTimer);
+    this.stopChallengeTimer();
+    this.setState({
+      gameState: "active",
+      challengeState: "gap",
+      currentChallenge: null,
+      feedback: null,
+      revealedPositions: [],
+      challengeRemainingMs: 0,
+    });
     this.revealTimer = setTimeout(() => {
+      this.revealTimer = null;
+      if (this.state.gameState === "finished") return;
       if (this.state.sessionRemainingMs <= 0) {
         this.finishSession();
         return;
       }
       this.beginNextChallenge();
-    }, delayMs);
+    }, NOTE_GAME_CONFIG.gapMs);
   }
 
   private finishSession(): void {

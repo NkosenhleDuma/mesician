@@ -7,6 +7,7 @@ import { getDifficulty, getRegion } from "@/lib/exercises/note-selection/config"
 import { modeLabel } from "@/lib/exercises/note-selection/challenge-generator";
 import type { MutableRefObject } from "react";
 import { LiveDetectionStrip } from "@/components/detection/DetectionReadout";
+import { LiveDetectionFretboard } from "@/components/detection/DetectionFretboard";
 import type { SoundingNote } from "@/lib/detection/sounding";
 import type { NoteDetectorStatus } from "@/lib/exercises/note-selection/use-note-game";
 import type { NoteGameState } from "@/lib/exercises/note-selection/types";
@@ -122,17 +123,19 @@ export function NoteGamePlay({
         sessionRemainingMs={state.sessionRemainingMs}
       />
 
-      {challenge && (
+      {state.challengeState === "gap" || challenge ? (
         <ChallengeDisplay
-          displayName={challenge.displayName}
-          modeLabel={modeLabel(challenge.mode)}
-          stringNumber={challenge.string}
+          blank={state.challengeState === "gap"}
+          showRing={state.challengeState === "waiting"}
+          displayName={challenge?.displayName ?? ""}
+          modeLabel={challenge ? modeLabel(challenge.mode) : modeLabel(config.mode)}
+          stringNumber={challenge?.string}
           regionName={regionName}
           challengeRemainingMs={state.challengeRemainingMs}
           difficulty={config.difficulty}
           feedback={state.feedback}
         />
-      )}
+      ) : null}
 
       <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
 
@@ -161,6 +164,12 @@ export function NoteGamePlay({
           End session
         </button>
       </div>
+      {showDiagnostics && detectorStatus === "nnls" ? (
+        <section className="space-y-1">
+          <h2 className="text-xs font-medium text-zinc-400">NNLS frets</h2>
+          <LiveDetectionFretboard readRef={readNotesRef} />
+        </section>
+      ) : null}
       {showDiagnostics && diagnostics ? <AudioDiagnostics snapshot={diagnostics} /> : null}
 
       {state.detectorPaused && (
