@@ -49,7 +49,9 @@ export interface DetectorNote {
   centsDeviation?: number;
   /** `performance.now()` at emission. */
   emittedAtMs: number;
-  endReason?: "release" | "reattack" | "gap" | "stop";
+  endReason?: "release" | "reattack" | "gap" | "stop" | "reassign";
+  /** True while a held fret is no longer the measured selection. */
+  provisional?: boolean;
 }
 
 export type ChordEvent = {

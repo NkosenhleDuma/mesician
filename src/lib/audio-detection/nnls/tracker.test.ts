@@ -75,6 +75,13 @@ function frame(rows: Row[], opts?: { gated?: boolean }): DecodeResult {
   }
   return {
     positionActivations: new Float32Array(rows.length),
+    refitActivations: new Float32Array(rows.length),
+    selectionByString: [null, null, null, null, null, null, null],
+    hypotheses: [],
+    removals: [],
+    searchIncomplete: false,
+    refitCount: 0,
+    candidates: [],
     selected,
     inspection: [],
     pitches: [...byMidi.values()],
@@ -102,7 +109,7 @@ function tracker(partial?: Partial<TrackerConfig>): { step: (time: number, rows:
 }
 
 function notes(events: DetectorEvent[], type: DetectorEvent["type"]): DetectorNote[] {
-  return events.flatMap((event) => (event.type === type && event.type !== "chord" ? [event.note] : []));
+  return events.flatMap((event) => (event.type === type && event.type !== "chord" && event.type !== "detector_discontinuity" ? [event.note] : []));
 }
 
 const E4: Row = { p: 0, string: 1, fret: 0, midi: 64, score: 0.8, activation: 1 };

@@ -167,4 +167,26 @@ describe("wasm loader", () => {
     wasmSolver.dispose();
     tsSolver.dispose();
   });
+
+  it("matches the TypeScript objective when continuity is active and when a subset drops a position", async () => {
+    const compiled = await WebAssembly.compile(wasmBytes("nnls-simd.wasm"));
+    const wasmSolver = await createWasmSolver(compiled, "wasm-simd", 1, 2);
+    const tsSolver = createTsSolver(1, 2, () => 0);
+    for (const solver of [wasmSolver, tsSolver] as NnlsSolver[]) {
+      solver.dictionary().set([1, 0.5]);
+      solver.loadDictionary();
+      solver.observation().set([1]);
+      solver.setTemporal({ mu: [0.4, 0.2], zPrev: [0.5, 0.25], columnPosition: [0, 1] });
+    }
+    const tsSolved = tsSolver.solve(ABS, false);
+    const wasmSolved = wasmSolver.solve(ABS, false);
+    expect(wasmSolved.objective).toBeCloseTo(tsSolved.objective, 6);
+    expect(wasmSolved.temporal ?? 0).toBeCloseTo(tsSolved.temporal ?? 0, 6);
+    const tsSubset = tsSolver.solveSubset([], 0);
+    const wasmSubset = wasmSolver.solveSubset([], 0);
+    expect(wasmSubset.objective).toBeCloseTo(tsSubset.objective, 6);
+    expect(wasmSubset.temporal ?? 0).toBeCloseTo(0.5 * (0.4 * 0.5 * 0.5 + 0.2 * 0.25 * 0.25), 6);
+    wasmSolver.dispose();
+    tsSolver.dispose();
+  });
 });

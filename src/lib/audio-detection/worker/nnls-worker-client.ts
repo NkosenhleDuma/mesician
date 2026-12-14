@@ -394,8 +394,8 @@ export class NnlsWorkerClient {
     this.post({ type: "setInputGain", inputGain });
   }
 
-  setConfig(partial: DeepPartial<DetectorConfig>): void {
-    this.post({ type: "setConfig", config: partial });
+  setConfig(partial: DeepPartial<DetectorConfig>, revision?: number): void {
+    this.post({ type: "setConfig", config: partial, revision });
   }
 
   startLive(): void {

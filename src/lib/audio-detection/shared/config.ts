@@ -15,7 +15,9 @@ export const FeatureConfigSchema = z
     highpassHz: z.number().min(0).max(80),
     noiseSubtract: z.boolean(),
     noiseSubtractFactor: z.number().min(0).max(4),
-    weighting: z.enum(["identity", "inverse-noise"]),
+    weighting: z.enum(["identity", "inverse-noise", "inverse-magnitude"]),
+    whiteningGamma: z.number().min(0).max(0.75).default(0.25),
+    maxRelativeWeight: z.number().min(1).max(10).default(4),
     preprocVersion: z.literal(1),
   })
   .refine(nyquist, { message: "fMinHz < fMaxHz < analysisRate/2" });
@@ -34,18 +36,23 @@ export const DEFAULT_FEATURE_CONFIG: FeatureConfig = {
   noiseSubtract: false,
   noiseSubtractFactor: 1.0,
   weighting: "identity",
+  whiteningGamma: 0.25,
+  maxRelativeWeight: 4,
   preprocVersion: 1,
 };
 
 export const SolverConfigSchema = z.object({
   backend: z.enum(["auto", "wasm-simd", "wasm-scalar", "ts"]),
-  lambdaMode: z.enum(["relative", "absolute"]),
+  lambdaMode: z.enum(["off", "relative", "absolute"]),
   alpha: z.number().min(0).max(1),
   lambdaAbs: z.number().min(0),
   maxSweeps: z.number().int().min(1).max(500),
   tol: z.number().min(1e-8).max(1e-1),
   timeBudgetMs: z.number().min(0.5).max(100),
   silenceGateFactor: z.number().min(0).max(20),
+  warmStart: z.boolean().default(true),
+  temporalMu: z.number().min(0).max(1).default(0),
+  onsetMuScale: z.number().min(0).max(1).default(0.25),
 });
 
 export type SolverConfig = z.infer<typeof SolverConfigSchema>;
@@ -59,6 +66,9 @@ export const DEFAULT_SOLVER_CONFIG: SolverConfig = {
   tol: 1e-3,
   timeBudgetMs: 8,
   silenceGateFactor: 3,
+  warmStart: true,
+  temporalMu: 0,
+  onsetMuScale: 0.25,
 };
 
 export const DecoderConfigSchema = z.object({
@@ -71,6 +81,16 @@ export const DecoderConfigSchema = z.object({
   relRef: z.number(),
   marginRef: z.number(),
   inspectionRel: z.number(),
+  constrained: z.boolean().default(false),
+  candidatesPerString: z.number().int().min(1).max(6).default(3),
+  searchPasses: z.number().int().min(1).max(5).default(2),
+  maxRefits: z.number().int().min(1).max(100).default(24),
+  restrictedSweeps: z.number().int().min(1).max(100).default(15),
+  refitBudgetMs: z.number().min(0).max(100).default(8),
+  jointSwaps: z.boolean().default(true),
+  alternatives: z.boolean().default(true),
+  minCostMargin: z.number().min(0).max(1).default(0.01),
+  minRemovalFitGain: z.number().min(0).max(1).default(0.005),
 });
 
 export type DecoderConfig = z.infer<typeof DecoderConfigSchema>;
@@ -85,6 +105,16 @@ export const DEFAULT_DECODER_CONFIG: DecoderConfig = {
   relRef: 0.3,
   marginRef: 0.5,
   inspectionRel: 0.02,
+  constrained: false,
+  candidatesPerString: 3,
+  searchPasses: 2,
+  maxRefits: 24,
+  restrictedSweeps: 15,
+  refitBudgetMs: 8,
+  jointSwaps: true,
+  alternatives: true,
+  minCostMargin: 0.01,
+  minRemovalFitGain: 0.005,
 };
 
 export const TrackerConfigSchema = z
@@ -97,6 +127,11 @@ export const TrackerConfigSchema = z
     reattackRatio: z.number(),
     onsetBackdateMs: z.number(),
     gapGraceFrames: z.number().int(),
+    perString: z.boolean().default(false),
+    switchFrames: z.number().int().min(1).max(10).default(3),
+    switchAdvantage: z.number().min(0).max(1).default(0.2),
+    onsetSwitchFrames: z.number().int().min(1).max(5).default(2),
+    onsetWindowMs: z.number().min(10).max(200).default(70),
   })
   .refine((cfg) => cfg.exitScore < cfg.enterScore, {
     message: "exitScore must be < enterScore",
@@ -113,6 +148,11 @@ export const DEFAULT_TRACKER_CONFIG: TrackerConfig = {
   reattackRatio: 1.5,
   onsetBackdateMs: 120,
   gapGraceFrames: 2,
+  perString: false,
+  switchFrames: 3,
+  switchAdvantage: 0.2,
+  onsetSwitchFrames: 2,
+  onsetWindowMs: 70,
 };
 
 export const CalibrationConfigSchema = z.object({
@@ -191,6 +231,52 @@ export function parseTrackerConfig(input: unknown): TrackerConfig {
 
 export function parseCalibrationConfig(input: unknown): CalibrationConfig {
   return CalibrationConfigSchema.parse(input);
+}
+
+/** Today's decoder and tracker, with the temporal weight off. */
+export const LEGACY_DETECTOR_CONFIG: DetectorConfig = DEFAULT_DETECTOR_CONFIG;
+
+export function stabilisedDetectorConfig(): DetectorConfig {
+  return mergeDetectorConfig(DEFAULT_DETECTOR_CONFIG, {
+    solver: {
+      backend: "wasm-simd",
+      lambdaMode: "relative",
+      alpha: 0.02,
+      lambdaAbs: 0,
+      maxSweeps: 30,
+      tol: 0.001,
+      warmStart: true,
+      temporalMu: 0.05,
+      onsetMuScale: 0.25,
+    },
+    decoder: {
+      constrained: true,
+      candidatesPerString: 3,
+      searchPasses: 2,
+      maxRefits: 24,
+      restrictedSweeps: 15,
+      refitBudgetMs: 8,
+      jointSwaps: true,
+      alternatives: true,
+      minCostMargin: 0.01,
+      minRemovalFitGain: 0.005,
+    },
+    tracker: {
+      perString: true,
+      onFrames: 2,
+      offFrames: 4,
+      switchFrames: 3,
+      switchAdvantage: 0.2,
+      onsetSwitchFrames: 2,
+      onsetWindowMs: 70,
+      strumWindowMs: 120,
+    },
+    feature: {
+      weighting: "identity",
+      whiteningGamma: 0.25,
+      maxRelativeWeight: 4,
+    },
+  });
 }
 
 export function mergeDetectorConfig(

@@ -1,14 +1,14 @@
 {
-  "abiVersion": 1,
+  "abiVersion": 2,
   "rustc": "rustc 1.87.0 (17067e9ac 2025-05-09)",
   "files": {
     "nnls-simd.wasm": {
-      "sha256": "a2e80d41ce9041f8d5861c5d1bab3b2a26ea579e3cf0ce77428dde628314d8c1",
-      "bytes": 29362
+      "sha256": "218bee3030c88d6344beb96f6b91f13b88e75e9159e226a61edb7c4123f76464",
+      "bytes": 36010
     },
     "nnls-scalar.wasm": {
-      "sha256": "b0a5c0ef12fde7471b19f811093ac44d926f44bc4811aa07ec35f72c467799c3",
-      "bytes": 28694
+      "sha256": "7bda435ee33caecfb8dad1c60c180d3057595a3e394621bae24766f2ba768bc9",
+      "bytes": 35238
     }
   }
 }

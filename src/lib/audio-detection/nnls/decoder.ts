@@ -1,3 +1,4 @@
+import { runConstrainedDecode, type Hypothesis, type RemovalEvidence } from "./constrained-decode";
 import type { CompactPosition, PitchHypothesis } from "@/lib/audio-detection/detector/detector";
 import type { CellKey, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
 import type { DecoderConfig } from "@/lib/audio-detection/shared/config";
@@ -24,6 +25,10 @@ export interface DecodeInput {
    * Lets an already ambiguous string prefer its sustain column. Off by default.
    */
   lowFlux?: boolean;
+  /** Position index per string number, or null. Index 0 is unused. */
+  previousSelection?: Array<number | null>;
+  /** Ignore the wall-clock refit budget. Offline analysis sets this. */
+  deterministicBudget?: boolean;
 }
 
 export interface SelectedPosition {
@@ -42,6 +47,11 @@ export interface SelectedPosition {
   reason?: string;
   /** `h_sustain / (h_attack + h_sustain)` for this position. */
   sustainShare?: number;
+  /** Normalised cost(alternative) − cost(selected). Null when the comparison was not run. */
+  costMargin?: number | null;
+  /** Normalised residual improvement from keeping this position. Null when unknown. */
+  removalFitGain?: number | null;
+  marginKnown?: boolean;
 }
 
 export interface PositionSnapshot {
@@ -67,6 +77,15 @@ export interface DecodeResult {
   relativeResidual: number;
   gated: boolean;
   gateReason?: "residual" | "solver" | "session";
+  /** Refitted position energy. Not a copy of the raw heatmap. */
+  refitActivations: Float32Array;
+  /** Position index per string number, or null. Index 0 is unused. */
+  selectionByString: Array<number | null>;
+  hypotheses: Hypothesis[];
+  removals: RemovalEvidence[];
+  searchIncomplete: boolean;
+  refitCount: number;
+  candidates: Array<{ position: number; string: StringNumber; reason: string }>;
   /** Valid until the next `decode`. */
   positionAt(p: number): PositionSnapshot;
 }
@@ -121,6 +140,8 @@ export function createDecoder(ctx: DecoderContext): {
   const marginOf = new Float64Array(P);
   const scoreOf = new Float64Array(P);
   const positionActivations = new Float32Array(P);
+  const refitActivations = new Float32Array(P);
+  const blankSelection = (): Array<number | null> => [null, null, null, null, null, null, null];
   const state: PositionState[] = Array.from({ length: P }, () => "rejected");
   const reason: Array<string | undefined> = Array.from({ length: P }, () => undefined);
   const wasCandidate = new Uint8Array(P);
@@ -166,6 +187,7 @@ export function createDecoder(ctx: DecoderContext): {
 
   function empty(relativeResidual: number, gated: boolean, gateReason?: DecodeResult["gateReason"]): DecodeResult {
     positionActivations.fill(0);
+    refitActivations.fill(0);
     activation.fill(0);
     rel.fill(0);
     marginOf.fill(0);
@@ -184,6 +206,13 @@ export function createDecoder(ctx: DecoderContext): {
       relativeResidual,
       gated,
       gateReason,
+      refitActivations,
+      selectionByString: blankSelection(),
+      hypotheses: [],
+      removals: [],
+      searchIncomplete: false,
+      refitCount: 0,
+      candidates: [],
       positionAt,
     };
   }
@@ -216,6 +245,7 @@ export function createDecoder(ctx: DecoderContext): {
     }
 
     const relativeResidual = normB > 0 ? Math.sqrt(Math.max(0, solve.residual2)) / normB : 0;
+    if (cfg.constrained) return finishConstrained(input, normB2, relativeResidual);
     const candidates: number[] = [];
     for (let p = 0; p < P; p++) {
       const absCut = (leakage[p] ?? 0) * cfg.absMinFactor;
@@ -537,6 +567,173 @@ export function createDecoder(ctx: DecoderContext): {
       relativeResidual,
       gated,
       gateReason,
+      refitActivations: copyActivations(positionActivations),
+      selectionByString: selectionFrom(selected),
+      hypotheses: [],
+      removals: [],
+      searchIncomplete: false,
+      refitCount: refits,
+      candidates: [],
+      positionAt,
+    };
+  }
+
+  function copyActivations(source: Float32Array): Float32Array {
+    refitActivations.set(source);
+    return refitActivations;
+  }
+
+  function selectionFrom(rows: SelectedPosition[]): Array<number | null> {
+    const selection = blankSelection();
+    for (const row of rows) selection[row.string] = row.p;
+    return selection;
+  }
+
+  function finishConstrained(input: DecodeInput, normB2: number, relativeResidual: number): DecodeResult {
+    const outcome = runConstrainedDecode({
+      dictionary,
+      cfg,
+      alternatives: ctx.alternatives,
+      meta,
+      activation,
+      solver: input.solver,
+      lambda: input.solve.lambda,
+      normB2,
+      previousSelection: input.previousSelection,
+      deterministicBudget: input.deterministicBudget,
+    });
+    refitActivations.fill(0);
+    const fit = outcome.fit;
+    if (fit) {
+      for (let position = 0; position < P; position++) refitActivations[position] = fit.activation[position] ?? 0;
+    }
+    for (const candidate of outcome.candidates) wasCandidate[candidate.position] = 1;
+    const removalOf = new Map(outcome.removals.map((row) => [row.position, row]));
+    const selected: SelectedPosition[] = [];
+    for (let slot = 0; slot < STRING_ORDER.length; slot++) {
+      const position = outcome.support[slot];
+      if (position == null) continue;
+      const row = meta[position];
+      const removal = removalOf.get(position);
+      const known = removal?.known === true;
+      let chosenState: "candidate" | "ambiguous" = "candidate";
+      let why: string | undefined;
+      if (outcome.searchIncomplete) {
+        chosenState = "ambiguous";
+        why = "search-incomplete";
+      } else if (
+        cfg.alternatives &&
+        (!known || (removal?.costMargin ?? 0) < cfg.minCostMargin || (removal?.removalFitGain ?? 0) < cfg.minRemovalFitGain)
+      ) {
+        chosenState = "ambiguous";
+        why = known ? "alternative-close" : "unverified";
+      }
+      const margin = removal?.costMargin ?? 0;
+      const relTerm = cfg.relRef > 0 ? clamp01((rel[position] ?? 0) / cfg.relRef) : 0;
+      const marginTerm = known && cfg.minCostMargin > 0 ? clamp01(Math.max(0, margin) / cfg.minCostMargin) : known ? 1 : 0.5;
+      const gain = removal?.removalFitGain ?? 0;
+      const fitTerm =
+        known && cfg.minRemovalFitGain > 0 ? clamp01(Math.max(0, gain) / cfg.minRemovalFitGain) : known ? 1 : 0.5;
+      const score = relTerm * marginTerm * fitTerm * (1 - Math.min(1, relativeResidual));
+      state[position] = chosenState;
+      reason[position] = why;
+      marginOf[position] = margin;
+      scoreOf[position] = score;
+      const item: SelectedPosition = {
+        p: position,
+        key: row.key,
+        string: row.string,
+        fret: row.fret,
+        midi: row.midi,
+        activation: fit?.activation[position] ?? 0,
+        rel: rel[position] ?? 0,
+        margin,
+        refitDelta: removal?.removalFitGain ?? null,
+        score,
+        state: chosenState,
+        alternatives: (ctx.alternatives[position] ?? []).slice(),
+        sustainShare: sustainShareOf[position] ?? 0,
+        costMargin: removal?.costMargin ?? null,
+        removalFitGain: removal?.removalFitGain ?? null,
+        marginKnown: known,
+      };
+      if (why) item.reason = why;
+      selected.push(item);
+    }
+
+    let gated = false;
+    let gateReason: DecodeResult["gateReason"];
+    if (relativeResidual > cfg.residualMax) {
+      gated = true;
+      gateReason = "residual";
+    } else if (input.solve.status === "budget" || input.solve.status === "maxIter") {
+      gated = true;
+      gateReason = "solver";
+    } else if (input.sessionSevere) {
+      gated = true;
+      gateReason = "session";
+    }
+
+    const groups = new Map<number, { indices: number[]; resolved: SelectedPosition[] }>();
+    for (const sel of selected) {
+      let group = groups.get(sel.midi);
+      if (!group) {
+        group = { indices: [], resolved: [] };
+        groups.set(sel.midi, group);
+      }
+      group.indices.push(sel.p);
+      if (sel.state === "candidate") group.resolved.push(sel);
+      for (const alias of sel.alternatives) {
+        if (!group.indices.includes(alias)) group.indices.push(alias);
+      }
+    }
+    const pitches: PitchHypothesis[] = [...groups.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([midi, group]) => ({
+        midi,
+        pitchScore: cfg.relRef > 0 ? clamp01(group.indices.reduce((sum, position) => sum + (rel[position] ?? 0), 0) / cfg.relRef) : 0,
+        positions: group.indices.slice().sort((a, b) => a - b).map((position) => meta[position].key),
+        resolved: group.resolved.length === 1 ? meta[group.resolved[0].p].key : null,
+      }));
+
+    const inspection: CompactPosition[] = [];
+    for (let position = 0; position < P; position++) {
+      if ((rel[position] ?? 0) < cfg.inspectionRel && state[position] === "rejected") continue;
+      const row: CompactPosition = {
+        key: meta[position].key,
+        activation: activation[position] ?? 0,
+        rel: rel[position] ?? 0,
+        score: scoreOf[position] ?? 0,
+        margin: marginOf[position] ?? 0,
+        state: state[position] ?? "rejected",
+        sustainShare: sustainShareOf[position] ?? 0,
+      };
+      if (reason[position]) row.reason = reason[position];
+      const removal = removalOf.get(position);
+      if (removal) {
+        row.refitDelta = removal.removalFitGain;
+        row.costMargin = removal.costMargin;
+        row.removalFitGain = removal.removalFitGain;
+      }
+      inspection.push(row);
+    }
+    inspection.sort((a, b) => b.activation - a.activation || a.key.localeCompare(b.key));
+
+    return {
+      positionActivations,
+      selected,
+      inspection,
+      pitches,
+      relativeResidual,
+      gated,
+      gateReason,
+      refitActivations,
+      selectionByString: selectionFrom(selected),
+      hypotheses: outcome.hypotheses,
+      removals: outcome.removals,
+      searchIncomplete: outcome.searchIncomplete,
+      refitCount: outcome.refitCount,
+      candidates: outcome.candidates,
       positionAt,
     };
   }

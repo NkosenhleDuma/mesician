@@ -122,7 +122,9 @@ export function DetectionsPanel() {
           <li key={`${index}-${eventLabel(event, named)}`}>
             {event.type === "chord"
               ? formatChordEvent(event.chord, named)
-              : `${event.type} ${noteName(event.note.pitchMidi)} ${event.note.startMs.toFixed(0)} ms · ${event.note.position ? `${event.note.position.string}:${event.note.position.fret}` : "no position"} · ${event.note.positionStatus}`}
+              : event.type === "detector_discontinuity"
+                ? `discontinuity ${event.reason} ${event.timeMs.toFixed(0)} ms`
+                : `${event.type} ${noteName(event.note.pitchMidi)} ${event.note.startMs.toFixed(0)} ms · ${event.note.position ? `${event.note.position.string}:${event.note.position.fret}` : "no position"} · ${event.note.positionStatus}`}
           </li>
         ))}
         {recent.length === 0 ? <li className="text-zinc-500">No events yet.</li> : null}
@@ -133,6 +135,7 @@ export function DetectionsPanel() {
 
 function eventLabel(event: DetectorEvent, notes: ReadonlyMap<string, DetectorNote>): string {
   if (event.type === "chord") return formatChordEvent(event.chord, notes);
+  if (event.type === "detector_discontinuity") return `discontinuity:${event.reason}`;
   return `${event.type}:${event.note.id}`;
 }
 

@@ -2,172 +2,206 @@
 
 import { useEffect, useState } from "react";
 import { fieldClass, ghostButtonClass, primaryButtonClass } from "@/components/nnls-calibrate/ui";
+import { mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import {
-  mergeDetectorConfig,
-  type DeepPartial,
-  type DetectorConfig,
-  type FeatureConfig,
-} from "@/lib/audio-detection/shared/config";
+  DETECTOR_SETTINGS,
+  effectLabel,
+  frameSpanMs,
+  settingValue,
+  type DetectorSetting,
+  type SettingValue,
+} from "@/lib/audio-detection/shared/detector-settings";
 import { featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
 import { usePlayground } from "./context";
 import { Panel } from "./Panel";
 
-type Group = "solver" | "decoder" | "tracker";
+function cloneConfig(config: DetectorConfig): DetectorConfig {
+  return {
+    feature: { ...config.feature },
+    solver: { ...config.solver },
+    decoder: { ...config.decoder },
+    tracker: { ...config.tracker },
+  };
+}
 
-const FEATURE_FIELDS: Array<keyof FeatureConfig> = [
-  "fftSize",
-  "fMinHz",
-  "fMaxHz",
-  "representation",
-  "highpassHz",
-  "noiseSubtract",
-  "noiseSubtractFactor",
-  "weighting",
-];
+function writeSetting(config: DetectorConfig, setting: DetectorSetting, value: SettingValue): DetectorConfig {
+  const group = { ...config[setting.group], [setting.key]: value };
+  return { ...config, [setting.group]: group };
+}
 
 export function SettingsPanel() {
   const api = usePlayground();
-  const [draft, setDraft] = useState<FeatureConfig>(api.state.config.feature);
+  const [draft, setDraft] = useState<DetectorConfig>(() => cloneConfig(api.state.config));
   const [fingerprint, setFingerprint] = useState("");
-  const [hasDictionary, setHasDictionary] = useState(false);
+  const [dictionaryFingerprint, setDictionaryFingerprint] = useState("");
   const [fieldError, setFieldError] = useState<string | null>(null);
-  const [experimentName, setExperimentName] = useState("");
 
   useEffect(() => {
-    setDraft(api.state.config.feature);
-  }, [api.state.config]);
+    setDraft(cloneConfig(api.state.config));
+    // Slider edits update the store without changing the epoch. Resetting here would wipe a feature draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api.state.configEpoch]);
 
   useEffect(() => {
     let cancelled = false;
-    void featureFingerprint(draft).then(async (next) => {
+    void featureFingerprint(draft.feature).then(async (next) => {
       const dict = api.state.profileId ? await api.repo.getDictionary(api.state.profileId, next) : undefined;
       if (!cancelled) {
         setFingerprint(next);
-        setHasDictionary(Boolean(dict));
+        setDictionaryFingerprint(dict?.featureFingerprint ?? api.dictionary?.featureFingerprint ?? "");
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [api.repo, api.state.profileId, draft]);
+  }, [api.dictionary, api.repo, api.state.profileId, draft.feature]);
 
-  const editFeature = (key: keyof FeatureConfig, raw: string) => {
-    const current = draft[key];
-    let value: FeatureConfig[keyof FeatureConfig] = raw as never;
-    if (typeof current === "number") value = Number(raw) as never;
-    if (typeof current === "boolean") value = (raw === "true") as never;
-    setDraft({ ...draft, [key]: value });
-  };
-
-  const applyField = (group: Group, key: string, raw: string) => {
-    const current = api.state.config[group][key as keyof DetectorConfig[Group]];
-    const value = typeof current === "number" ? Number(raw) : raw;
-    const partial = { [group]: { [key]: value } } as DeepPartial<DetectorConfig>;
+  const commit = (setting: DetectorSetting, value: SettingValue) => {
+    const next = writeSetting(draft, setting, value);
+    const partial = { [setting.group]: { [setting.key]: value } } as DeepPartial<DetectorConfig>;
     try {
-      mergeDetectorConfig(api.state.config, partial);
-      setFieldError(null);
-      api.applyRuntime(partial);
+      mergeDetectorConfig(draft, partial);
     } catch (err) {
       setFieldError(err instanceof Error ? err.message : String(err));
+      return;
     }
+    setFieldError(null);
+    setDraft(next);
+    if (setting.effect.dictionary && setting.key !== "hop") return;
+    api.applyRuntime(partial);
   };
 
+  const blocked = Boolean(api.dictionary) && fingerprint !== "" && fingerprint !== (api.dictionary?.featureFingerprint ?? dictionaryFingerprint);
+
   return (
-    <Panel title="Settings">
-      <p className="mb-2 text-xs text-zinc-500">These values are the initial detector settings. M4 will tune them.</p>
-      <div className="space-y-3 text-xs text-zinc-300">
-        <div>
-          <h3 className="mb-1 font-medium text-zinc-100">Feature</h3>
-          <p className="mb-1 break-all text-zinc-500">{fingerprint || "…"} · {hasDictionary ? "Dictionary ready" : "Rebuild required"}</p>
-          <div className="grid grid-cols-2 gap-2">
-            <label>
-              Hop
-              <input
-                className={`${fieldClass} mt-1`}
-                type="number"
-                value={draft.hop}
-                onChange={(event) => setDraft({ ...draft, hop: Number(event.target.value) })}
-                onBlur={() => api.applyRuntime({ feature: { hop: Math.round(draft.hop) } })}
-              />
-            </label>
-            {FEATURE_FIELDS.map((key) => (
-              <label key={key}>
-                {key}
-                {typeof draft[key] === "boolean" ? (
-                  <select className={`${fieldClass} mt-1`} value={String(draft[key])} onChange={(event) => editFeature(key, event.target.value)}>
-                    <option value="true">true</option>
-                    <option value="false">false</option>
-                  </select>
-                ) : (
-                  <input className={`${fieldClass} mt-1`} value={String(draft[key])} onChange={(event) => editFeature(key, event.target.value)} />
-                )}
-              </label>
-            ))}
-          </div>
-          <button type="button" className={`${primaryButtonClass} mt-2`} onClick={() => void api.rebuildFeature(draft)}>
-            Rebuild dictionary
-          </button>
-        </div>
-        {(["solver", "decoder", "tracker"] as Group[]).map((group) => (
+    <Panel
+      title="Settings"
+      extra={
+        <span className="text-xs text-zinc-400">
+          {api.state.detectorDirty ? "Unsaved" : "Saved"}
+          {api.state.configRevision > api.state.appliedRevision ? " · sending" : ""}
+        </span>
+      }
+    >
+      <div className="space-y-3 text-xs text-zinc-300" onPointerUp={() => api.flushConfig()} onPointerCancel={() => api.flushConfig()}>
+        <p className="break-all text-zinc-500">
+          {fingerprint || "…"} · {blocked ? "Dictionary mismatch — rebuild before this feature grid can run" : "Dictionary matches"}
+        </p>
+        {(["feature", "solver", "decoder", "tracker"] as const).map((group) => (
           <div key={group}>
             <h3 className="mb-1 font-medium capitalize text-zinc-100">{group}</h3>
-            <div className="grid grid-cols-2 gap-2">
-              {Object.entries(api.state.config[group]).map(([key, value]) => (
-                <label key={key}>
-                  {key}
-                  <input
-                    className={`${fieldClass} mt-1`}
-                    defaultValue={String(value)}
-                    key={`${group}-${key}-${String(value)}`}
-                    onBlur={(event) => applyField(group, key, event.target.value)}
-                  />
-                </label>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {DETECTOR_SETTINGS.filter((setting) => setting.group === group).map((setting) => (
+                <SettingControl
+                  key={`${setting.group}.${setting.key}`}
+                  setting={setting}
+                  value={settingValue(draft, setting)}
+                  hop={draft.feature.hop}
+                  onCommit={(value) => commit(setting, value)}
+                />
               ))}
             </div>
           </div>
         ))}
         {fieldError ? <p className="text-amber-200">{fieldError}</p> : null}
-        <button type="button" className={ghostButtonClass} onClick={() => api.resetConfig()}>
-          Reset to defaults
+        <button type="button" className={primaryButtonClass} disabled={!blocked && fingerprint === api.dictionary?.featureFingerprint} onClick={() => void api.rebuildFeature(draft.feature)}>
+          Rebuild dictionary
         </button>
-        <div>
-          <h3 className="mb-1 font-medium text-zinc-100">Experiments</h3>
-          <div className="flex flex-wrap gap-2">
-            <input className={fieldClass} placeholder="Name" value={experimentName} onChange={(event) => setExperimentName(event.target.value)} />
-            <button type="button" className={ghostButtonClass} onClick={() => api.saveExperiment(experimentName)}>
-              Save
-            </button>
-            <button type="button" className={ghostButtonClass} onClick={() => api.exportExperimentsFile()}>
-              Export
-            </button>
-            <label className={ghostButtonClass}>
-              Import
-              <input
-                type="file"
-                accept="application/json,.json"
-                className="hidden"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (!file) return;
-                  void file.text().then((text) => api.importExperimentsFile(text));
-                }}
-              />
-            </label>
-          </div>
-          <ul className="mt-2 space-y-1">
-            {api.experiments.map((experiment) => (
-              <li key={experiment.name} className="flex items-center justify-between gap-2">
-                <span>{experiment.name}</span>
-                <span className="flex gap-2">
-                  <button type="button" onClick={() => api.loadExperiment(experiment.name)}>Load</button>
-                  <button type="button" onClick={() => api.deleteExperiment(experiment.name)}>Delete</button>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
+        <button type="button" className={ghostButtonClass} onClick={() => api.revertDetector()}>
+          Revert
+        </button>
       </div>
     </Panel>
+  );
+}
+
+function SettingControl({
+  setting,
+  value,
+  hop,
+  onCommit,
+}: {
+  setting: DetectorSetting;
+  value: SettingValue;
+  hop: number;
+  onCommit: (value: SettingValue) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const span = setting.frameCount && typeof value === "number" ? frameSpanMs(value, hop) : null;
+
+  const commitText = () => {
+    if (setting.kind === "boolean") return;
+    if (setting.kind === "enum") {
+      onCommit(text);
+      return;
+    }
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed)) return;
+    const next = setting.numericOnly || setting.min === undefined ? parsed : Math.min(setting.max ?? parsed, Math.max(setting.min, parsed));
+    onCommit(next);
+  };
+
+  return (
+    <label className="block" title={`${setting.explanation} ${effectLabel(setting.effect)}`}>
+      <span className="text-zinc-200">
+        {setting.label}
+        {setting.unit ? <span className="text-zinc-500"> ({setting.unit})</span> : null}
+      </span>
+      {setting.kind === "boolean" ? (
+        <input className="ml-2" type="checkbox" checked={value === true} onChange={(event) => onCommit(event.target.checked)} />
+      ) : setting.kind === "enum" ? (
+        <select
+          className={`${fieldClass} mt-1`}
+          value={String(value)}
+          onChange={(event) => onCommit(typeof value === "number" ? Number(event.target.value) : event.target.value)}
+        >
+          {(setting.options ?? []).map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <span className="mt-1 flex flex-col gap-1">
+          {setting.numericOnly ? null : (
+            <input
+              type="range"
+              min={setting.log ? 0 : setting.min}
+              max={setting.log ? 1 : setting.max}
+              step={setting.log ? 0.001 : setting.step}
+              value={
+                setting.log && typeof value === "number" && setting.min && setting.max
+                  ? (Math.log(Math.max(value, setting.min)) - Math.log(setting.min)) / (Math.log(setting.max) - Math.log(setting.min))
+                  : typeof value === "number"
+                    ? value
+                    : 0
+              }
+              onChange={(event) => {
+                if (setting.log && setting.min && setting.max) {
+                  const t = Number(event.target.value);
+                  onCommit(Math.exp(Math.log(setting.min) + t * (Math.log(setting.max) - Math.log(setting.min))));
+                  return;
+                }
+                onCommit(Number(event.target.value));
+              }}
+            />
+          )}
+          <input
+            className={fieldClass}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            onBlur={commitText}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitText();
+            }}
+          />
+        </span>
+      )}
+      <span className="mt-1 block text-zinc-500">
+        {setting.explanation}
+        {span != null ? ` About ${span.toFixed(0)} ms at this hop.` : ""} {effectLabel(setting.effect)}.
+      </span>
+    </label>
   );
 }

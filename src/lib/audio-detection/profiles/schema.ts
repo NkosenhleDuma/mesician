@@ -130,12 +130,27 @@ export interface SessionRecord {
   warnings: string[];
 }
 
+export interface DetectorProfileRecord {
+  id: string;
+  name: string;
+  schemaVersion: 1;
+  revision: number;
+  settings: DetectorConfig;
+  createdAt: string;
+  updatedAt: string;
+  basedOnPreset?: string;
+}
+
 export interface TraceRecord {
   id: string;
   name: string;
   createdAt: string;
   source: "live" | "offline" | "validation";
   profileId?: string;
+  /** Guitar profile that produced the dictionary. Same value as `profileId` when both are set. */
+  guitarProfileId?: string;
+  detectorProfileId?: string;
+  detectorRevision?: number;
   dictionaryId?: string;
   sourceSampleRate: number;
   /** Mono at the source rate. Optional. Bounded to 5 minutes by the writer. */

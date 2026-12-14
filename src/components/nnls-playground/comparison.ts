@@ -1,4 +1,4 @@
-import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
+import { isNoteEvent, type DetectorEvent, type FrameSummary } from "@/lib/audio-detection/detector/detector";
 import { percentileOf } from "@/lib/audio-detection/nnls/benchmark";
 import type { DetectorNote } from "@/lib/audio-detection/shared/types";
 
@@ -36,11 +36,13 @@ export type EventDiff = {
 };
 
 function noteOf(event: DetectorEvent): DetectorNote | null {
-  return event.type === "chord" ? null : event.note;
+  return isNoteEvent(event) ? event.note : null;
 }
 
 function startOf(event: DetectorEvent): number {
-  return event.type === "chord" ? event.chord.startMs : event.note.startMs;
+  if (event.type === "chord") return event.chord.startMs;
+  if (event.type === "detector_discontinuity") return event.timeMs;
+  return event.note.startMs;
 }
 
 function samePosition(a: DetectorNote, b: DetectorNote): boolean {

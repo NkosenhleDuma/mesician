@@ -1,4 +1,4 @@
-import type { DetectorEvent } from "@/lib/audio-detection/detector/detector";
+import { isNoteEvent, type DetectorEvent } from "@/lib/audio-detection/detector/detector";
 import { cosineTail, displayedMatchScore, sustainDisplayFactor } from "@/lib/audio-detection/nnls/sustain-display";
 import { noteName } from "@/lib/audio-detection/shared/tuning";
 import type { ChordEvent, DetectorNote } from "@/lib/audio-detection/shared/types";
@@ -20,7 +20,7 @@ export type PossibleChordReading = {
 export function openDetectorNotes(events: readonly DetectorEvent[]): DetectorNote[] {
   const open = new Map<string, DetectorNote>();
   for (const event of events) {
-    if (event.type === "chord") continue;
+    if (!isNoteEvent(event)) continue;
     if (event.type === "note_off") {
       open.delete(event.note.id);
       continue;
@@ -33,7 +33,7 @@ export function openDetectorNotes(events: readonly DetectorEvent[]): DetectorNot
 export function noteNamesById(events: readonly DetectorEvent[]): Map<string, DetectorNote> {
   const notes = new Map<string, DetectorNote>();
   for (const event of events) {
-    if (event.type === "chord") continue;
+    if (!isNoteEvent(event)) continue;
     if (event.type === "note_off") continue;
     notes.set(event.note.id, event.note);
   }

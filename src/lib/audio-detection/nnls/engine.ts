@@ -9,6 +9,7 @@ import type { GuitarProfile } from "@/lib/audio-detection/shared/types";
 import { midiAt, parsePositionKey, positionKey } from "@/lib/audio-detection/shared/tuning";
 import { createDecoder } from "./decoder";
 import type { NnlsSolver, SolverParams } from "./solver-types";
+import { StringTracker } from "./string-tracker";
 import { NoteTracker } from "./tracker";
 
 export class EngineConfigError extends Error {
@@ -69,7 +70,13 @@ export class DetectionEngine {
   private sourceRate: number;
   private readonly session: EngineSession | undefined;
   private readonly decoder: ReturnType<typeof createDecoder>;
-  private readonly tracker: NoteTracker;
+  private tracker: NoteTracker | StringTracker;
+  private readonly now: () => number;
+  private readonly columnPosition: Int32Array;
+  private readonly zPrev: Float64Array;
+  private readonly muScratch: Float64Array;
+  private haveHistory = false;
+  private previousSelection: Array<number | null> = [null, null, null, null, null, null, null];
   private frontend: FeatureFrontend;
   private inputGain: number;
   private sampleTap: SampleTap | null = null;
@@ -110,13 +117,25 @@ export class DetectionEngine {
     this.solver.dictionary().set(opts.dictionary.columns);
     this.solver.loadDictionary();
     this.boundObservation = this.solver.observation();
+    this.now = opts.now ?? (() => performance.now());
+    this.columnPosition = new Int32Array(this.K);
+    this.columnPosition.fill(-1);
+    const positionColumns = opts.dictionary.positionColumns;
+    for (let position = 0; position < this.P; position++) {
+      const attack = positionColumns[position * 2] ?? -1;
+      const sustain = positionColumns[position * 2 + 1] ?? -1;
+      if (attack >= 0 && attack < this.K) this.columnPosition[attack] = position;
+      if (sustain >= 0 && sustain < this.K) this.columnPosition[sustain] = position;
+    }
+    this.zPrev = new Float64Array(this.P);
+    this.muScratch = new Float64Array(this.P);
     this.decoder = createDecoder({
       dictionary: opts.dictionary,
       profile: opts.profile,
       cfg: this.config.decoder,
       alternatives: alternativeIndices(opts.dictionary, opts.profile),
     });
-    this.tracker = new NoteTracker(this.config.tracker, { now: opts.now ?? (() => performance.now()) });
+    this.tracker = this.makeTracker(this.config.tracker);
     this.frontend = this.buildFrontend();
     this.applyNoise();
   }
@@ -144,10 +163,29 @@ export class DetectionEngine {
   }
 
   setRuntimeConfig(partial: DeepPartial<Pick<DetectorConfig, "solver" | "decoder" | "tracker">>): void {
+    const previous = this.config;
     const next = mergeDetectorConfig(this.config, partial);
     this.config = { ...this.config, solver: next.solver, decoder: next.decoder, tracker: next.tracker };
     this.decoder.setConfig(this.config.decoder);
-    this.tracker.setConfig(this.config.tracker);
+    if (previous.tracker.perString !== next.tracker.perString) this.tracker = this.makeTracker(next.tracker);
+    else this.tracker.setConfig(this.config.tracker);
+    if (solverObjectiveChanged(previous.solver, next.solver)) {
+      this.solver.reset();
+      this.clearHistory();
+    }
+    if (trackerPolicyChanged(previous.tracker, next.tracker) || previous.decoder.constrained !== next.decoder.constrained) {
+      this.tracker.reset();
+      this.clearHistory();
+      this.emitDiscontinuity("config");
+    }
+  }
+
+  /** Drops tracker and solver state without emitting note-off events. */
+  resetTracking(reason: "config" | "profile" | "hop"): void {
+    this.tracker.reset();
+    this.solver.reset();
+    this.clearHistory();
+    this.emitDiscontinuity(reason);
   }
 
   setHop(hop: number): void {
@@ -155,6 +193,9 @@ export class DetectionEngine {
     this.config = { ...this.config, feature: { ...this.config.feature, hop } };
     this.frontend = this.buildFrontend();
     this.applyNoise();
+    this.tracker.reset();
+    this.clearHistory();
+    this.emitDiscontinuity("hop");
   }
 
   setInputGain(inputGain: number): void {
@@ -188,8 +229,55 @@ export class DetectionEngine {
     this.tracker.reset();
     this.solver.reset();
     this.frontend.reset();
+    this.clearHistory();
     this.lastTimeMs = 0;
     this.rebindObservation();
+  }
+
+  private makeTracker(cfg: DetectorConfig["tracker"]): NoteTracker | StringTracker {
+    const opts = { now: this.now, idPrefix: "n" };
+    return cfg.perString ? new StringTracker(cfg, opts) : new NoteTracker(cfg, opts);
+  }
+
+  private clearHistory(): void {
+    this.haveHistory = false;
+    this.zPrev.fill(0);
+    this.previousSelection = [null, null, null, null, null, null, null];
+    this.solver.setTemporal(null);
+  }
+
+  private emitDiscontinuity(reason: "config" | "profile" | "hop"): void {
+    this.sinks.onEvent?.({ type: "detector_discontinuity", timeMs: this.lastTimeMs, reason });
+  }
+
+  private applyTemporal(timeMs: number, gap: boolean): void {
+    const weight = this.config.solver.temporalMu;
+    if (gap || !this.haveHistory || !(weight > 0)) {
+      this.solver.setTemporal(null);
+      return;
+    }
+    this.muScratch.fill(weight);
+    const age = timeMs - this.lastOnsetMs;
+    if (Number.isFinite(this.lastOnsetMs) && age >= 0 && age <= this.config.tracker.onsetWindowMs) {
+      const scale = this.config.solver.onsetMuScale;
+      for (let position = 0; position < this.P; position++) this.muScratch[position] *= scale;
+    }
+    this.solver.setTemporal({
+      mu: this.muScratch,
+      zPrev: this.zPrev,
+      columnPosition: this.columnPosition,
+    });
+  }
+
+  private rememberHistory(gap: boolean, status: string, decoded: { selectionByString: Array<number | null>; refitActivations: Float32Array; positionActivations: Float32Array }): void {
+    if (gap || status === "silent" || status === "invalid") {
+      this.clearHistory();
+      return;
+    }
+    this.previousSelection = decoded.selectionByString.slice();
+    const source = this.config.decoder.constrained ? decoded.refitActivations : decoded.positionActivations;
+    for (let position = 0; position < this.P; position++) this.zPrev[position] = source[position] ?? 0;
+    this.haveHistory = true;
   }
 
   private buildFrontend(): FeatureFrontend {
@@ -240,7 +328,8 @@ export class DetectionEngine {
     const featureMs = this.featureMs;
     this.featureMs = 0;
     const solverStarted = performance.now();
-    const solved = this.solver.solve(solverParams(this.config.solver), !frame.gapBefore);
+    this.applyTemporal(frame.timeMs, frame.gapBefore);
+    const solved = this.solver.solve(solverParams(this.config.solver), this.config.solver.warmStart && !frame.gapBefore);
     const solverMs = performance.now() - solverStarted;
     this.rebindObservation();
 
@@ -253,6 +342,8 @@ export class DetectionEngine {
       solver: this.solver,
       sessionSevere: this.session?.severeWarnings ?? false,
       lowFlux,
+      previousSelection: this.previousSelection,
+      deterministicBudget: this.mode === "offline",
     });
     this.tracker.step(
       { frameIndex: frame.frameIndex, timeMs: frame.timeMs, gapBefore: frame.gapBefore, decode: decoded },
@@ -260,6 +351,7 @@ export class DetectionEngine {
     );
     const decodeMs = performance.now() - decodeStarted;
     this.lastTimeMs = frame.timeMs;
+    this.rememberHistory(frame.gapBefore, solved.status, decoded);
 
     const summary: FrameSummary = {
       frameIndex: frame.frameIndex,
@@ -277,6 +369,15 @@ export class DetectionEngine {
       positions: decoded.inspection,
       pitches: decoded.pitches,
       timings: { featureMs, solverMs, decodeMs },
+      refitActivations: Float32Array.from(decoded.refitActivations),
+      searchIncomplete: decoded.searchIncomplete,
+      refitCount: decoded.refitCount,
+      tracked: this.config.tracker.perString && this.tracker instanceof StringTracker ? this.tracker.snapshot() : undefined,
+      objectiveParts: {
+        residual: 0.5 * solved.residual2,
+        temporal: solved.temporal ?? 0,
+        lambda: solved.objective - 0.5 * solved.residual2 - (solved.temporal ?? 0),
+      },
     };
     this.sinks.onSummary?.(summary);
     this.sinks.onFrameData?.(
@@ -287,6 +388,24 @@ export class DetectionEngine {
       { startSample: frame.startSample, endSample: frame.endSample },
     );
   }
+}
+
+function solverObjectiveChanged(previous: DetectorConfig["solver"], next: DetectorConfig["solver"]): boolean {
+  return (
+    previous.backend !== next.backend ||
+    previous.lambdaMode !== next.lambdaMode ||
+    previous.alpha !== next.alpha ||
+    previous.lambdaAbs !== next.lambdaAbs ||
+    previous.maxSweeps !== next.maxSweeps ||
+    previous.tol !== next.tol ||
+    previous.warmStart !== next.warmStart ||
+    previous.temporalMu !== next.temporalMu ||
+    previous.onsetMuScale !== next.onsetMuScale
+  );
+}
+
+function trackerPolicyChanged(previous: DetectorConfig["tracker"], next: DetectorConfig["tracker"]): boolean {
+  return JSON.stringify(previous) !== JSON.stringify(next);
 }
 
 function solverParams(solver: DetectorConfig["solver"]): SolverParams {

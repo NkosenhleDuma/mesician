@@ -6,10 +6,7 @@ import { useEffect, useState } from "react";
 import { ProfileManager } from "@/components/nnls-calibrate/ProfileManager";
 import { fieldClass, ghostButtonClass, primaryButtonClass } from "@/components/nnls-calibrate/ui";
 import type { ProfileRecord } from "@/lib/audio-detection/profiles/schema";
-import type { SolverConfig } from "@/lib/audio-detection/shared/config";
 import { usePlayground } from "./context";
-
-const BACKENDS: SolverConfig["backend"][] = ["auto", "wasm-simd", "wasm-scalar", "ts"];
 
 export function ProfileBar() {
   const api = usePlayground();
@@ -47,20 +44,30 @@ export function ProfileBar() {
             ))}
           </select>
         </label>
-        <label className="text-xs text-zinc-400">
-          Backend
+        <label className="min-w-48 flex-1 text-xs text-zinc-400">
+          Detector
           <select
             className={`${fieldClass} mt-1`}
-            value={state.backend}
-            onChange={(event) => api.setBackend(event.target.value as SolverConfig["backend"])}
+            value={state.detectorProfileId}
+            onChange={(event) => void api.selectDetectorProfile(event.target.value)}
           >
-            {BACKENDS.map((backend) => (
-              <option key={backend} value={backend}>
-                {backend}
+            {api.detectorProfiles.map((row) => (
+              <option key={row.id} value={row.id}>
+                {row.name}
+                {row.builtin ? "" : ` r${row.revision}`}
               </option>
             ))}
           </select>
         </label>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.duplicateDetectorProfile()}>
+          Duplicate
+        </button>
+        <button type="button" className={primaryButtonClass} onClick={() => void api.saveDetectorProfile()}>
+          {state.detectorDirty ? "Save" : "Saved"}
+        </button>
+        <button type="button" className={ghostButtonClass} disabled={!state.detectorDirty} onClick={() => api.revertDetector()}>
+          Revert
+        </button>
         <label className="flex min-h-11 items-center gap-2 text-sm text-zinc-200">
           <input
             type="checkbox"
@@ -93,6 +100,7 @@ export function ProfileBar() {
         </span>
         {state.status?.unrefreshed ? <span className="rounded bg-zinc-800 px-2 py-1 text-zinc-200">Unrefreshed</span> : null}
         {state.status?.backend ? <span className="text-zinc-500">Solver {state.status.backend}</span> : null}
+        {state.detectorDirty ? <span className="rounded bg-amber-950 px-2 py-1 text-amber-100">Unsaved detector</span> : null}
       </div>
       {state.profilesOpen ? (
         <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3">

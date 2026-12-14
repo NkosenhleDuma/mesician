@@ -78,13 +78,18 @@ export function FretHeatmap() {
           const index = dictionary.positionKeys.indexOf(key);
           let activation = 0;
           if (index >= 0 && summary) {
-            if (state.mode === "trace" && api.trace && api.trace.P > 0) {
-              const local = api.trace.summaries.findIndex((frame) => frame.frameIndex === summary.frameIndex);
-              if (local >= 0) activation = api.trace.positionActivations[local * api.trace.P + index] ?? 0;
+            if (state.heatmap.source === "raw") {
+              if (state.mode === "trace" && api.trace && api.trace.P > 0) {
+                const local = api.trace.summaries.findIndex((frame) => frame.frameIndex === summary.frameIndex);
+                if (local >= 0) activation = api.trace.positionActivations[local * api.trace.P + index] ?? 0;
+              } else {
+                activation = api.ring.activationsAt(summary.frameIndex)?.[index] ?? 0;
+              }
             } else {
-              activation = api.ring.activationsAt(summary.frameIndex)?.[index] ?? 0;
+              activation = summary.refitActivations?.[index] ?? 0;
             }
           }
+          const tracked = summary?.tracked?.find((item) => item.string === row.string && item.fret === fret);
           const filteredOut =
             state.heatmap.layer === "filtered" &&
             !confirmed.has(key) &&
@@ -102,7 +107,13 @@ export function FretHeatmap() {
             ctx.lineTo(x + cellW - 2, y + 2);
             ctx.stroke();
           }
-          if (confirmed.has(key)) {
+          if (state.heatmap.source === "tracked" && tracked && tracked.phase !== "idle") {
+            ctx.setLineDash(tracked.provisional || tracked.phase === "pending" ? [3, 2] : []);
+            ctx.strokeStyle = tracked.provisional ? "#fbbf24" : tracked.phase === "releasing" ? "#fb923c" : "#34d399";
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 2, y + 2, cellW - 4, cellH - 4);
+            ctx.setLineDash([]);
+          } else if (confirmed.has(key)) {
             ctx.strokeStyle = "#34d399";
             ctx.lineWidth = 2;
             ctx.strokeRect(x + 2, y + 2, cellW - 4, cellH - 4);
@@ -175,6 +186,15 @@ export function FretHeatmap() {
           <button type="button" className={state.heatmap.layer === "filtered" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { layer: "filtered" } })}>
             Filtered
           </button>
+          <button type="button" className={state.heatmap.source === "raw" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { source: "raw" } })}>
+            Raw z
+          </button>
+          <button type="button" className={state.heatmap.source === "refit" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { source: "refit" } })}>
+            Refit
+          </button>
+          <button type="button" className={state.heatmap.source === "tracked" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { source: "tracked" } })}>
+            Tracked
+          </button>
         </div>
       }
     >
@@ -183,7 +203,7 @@ export function FretHeatmap() {
         {state.heatmap.scale === "relative"
           ? `Relative to ||b||. relRef ${state.config.decoder.relRef}.`
           : "Absolute activation, scaled by the 99th percentile."}{" "}
-        Hatched cells are missing. Confirmed notes are outlined.
+        Raw and refit share the raw-activation scale. Tracked outlines are green when verified, amber when provisional, and orange while releasing.
       </p>
     </Panel>
   );

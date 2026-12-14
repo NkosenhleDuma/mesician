@@ -116,4 +116,28 @@ describe("DetectionEngine", () => {
         }),
     ).toThrow(EngineConfigError);
   });
+
+  it("emits a discontinuity without a note-off when tracking policy changes", () => {
+    const fingerprint = "engine-fp";
+    const dict = dictionary(fingerprint);
+    const engine = new DetectionEngine({
+      dictionary: dict,
+      profile: { id: "engine", strings: defaultProfileStrings(STANDARD_OPEN_MIDI, 0), referenceA4Hz: 440 },
+      config: DEFAULT_DETECTOR_CONFIG,
+      featureFingerprint: fingerprint,
+      solver: createTsSolver(dict.F, dict.K, () => 0),
+      sourceRate: 22050,
+      mode: "offline",
+      now: () => 0,
+    });
+    const events: DetectorEvent[] = [];
+    engine.pushChunk(
+      { data: new Float32Array(256), startSample: 0, ctxFrameAtStart: 0, gap: false },
+      { onEvent: (event) => events.push(event) },
+    );
+    events.length = 0;
+    engine.resetTracking("profile");
+    expect(events.map((event) => event.type)).toEqual(["detector_discontinuity"]);
+    expect(events.some((event) => event.type === "note_off")).toBe(false);
+  });
 });

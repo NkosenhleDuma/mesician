@@ -79,7 +79,7 @@ describe("sounding notes and chords", () => {
       { type: "note_off", note: { ...note("c", 71), endMs: 40, endReason: "release" } },
     ];
     const names = new Map(
-      events.flatMap((event) => (event.type === "chord" ? [] : [[event.note.id, event.note] as const])),
+      events.flatMap((event) => (event.type === "chord" || event.type === "detector_discontinuity" ? [] : [[event.note.id, event.note] as const])),
     );
     const chord = events.find((event) => event.type === "chord");
     if (!chord || chord.type !== "chord") throw new Error("missing chord");

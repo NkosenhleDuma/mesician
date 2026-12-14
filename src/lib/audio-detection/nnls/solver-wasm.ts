@@ -1,7 +1,15 @@
 import type { SolverConfig } from "@/lib/audio-detection/shared/config";
 import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
 import { createTsSolver } from "./solver-ts";
-import { SOLVER_STATUS_CODES, type NnlsSolver, type SolverParams, type SolveResult, type SubsetResult } from "./solver-types";
+import {
+  SOLVER_STATUS_CODES,
+  type NnlsSolver,
+  type SolverParams,
+  type SolveResult,
+  type SubsetResult,
+  type SubsetSolveOptions,
+  type TemporalParams,
+} from "./solver-types";
 
 /**
  * Minimal SIMD module from the wasm-feature-detect probe (`v128.const` / `i32x4.splat`).
@@ -24,6 +32,10 @@ type WasmExports = {
   nnls_subset_idx_ptr: (state: number) => number;
   nnls_subset_h_ptr: (state: number) => number;
   nnls_stats_ptr: (state: number) => number;
+  nnls_column_position_ptr: (state: number) => number;
+  nnls_mu_ptr: (state: number) => number;
+  nnls_z_prev_ptr: (state: number) => number;
+  nnls_set_temporal_count: (state: number, positions: number) => void;
   nnls_load_dictionary: (state: number) => void;
   nnls_set_noise_norm: (state: number, norm: number) => void;
   nnls_solve: (
@@ -38,6 +50,7 @@ type WasmExports = {
     warm: number,
   ) => number;
   nnls_solve_subset: (state: number, n: number, lambda: number) => number;
+  nnls_solve_subset_ex: (state: number, n: number, lambda: number, maxSweeps: number, tol: number) => number;
   nnls_reconstruct: (state: number, out: number) => void;
   nnls_alloc_f32: (n: number) => number;
   nnls_reset: (state: number) => void;
@@ -52,6 +65,9 @@ type Views = {
   subsetIdx: Int32Array;
   subsetH: Float64Array;
   stats: Float64Array;
+  columnPosition: Int32Array;
+  mu: Float64Array;
+  zPrev: Float64Array;
   recon: Float32Array;
 };
 
@@ -126,8 +142,8 @@ export async function createWasmSolver(
     env: { now_ms: () => performance.now() },
   });
   const wasm = instance.exports as unknown as WasmExports;
-  if (typeof wasm.nnls_abi_version !== "function" || wasm.nnls_abi_version() !== 1) {
-    throw new Error("NNLS wasm ABI is not version 1");
+  if (typeof wasm.nnls_abi_version !== "function" || wasm.nnls_abi_version() !== 2) {
+    throw new Error("NNLS wasm ABI is not version 2");
   }
   const state = wasm.nnls_create(F, K);
   if (state === 0) throw new Error("nnls_create failed");
@@ -152,6 +168,9 @@ function wrapSolver(
   const subsetIdxPtr = wasm.nnls_subset_idx_ptr(statePtr);
   const subsetHPtr = wasm.nnls_subset_h_ptr(statePtr);
   const statsPtr = wasm.nnls_stats_ptr(statePtr);
+  const columnPtr = wasm.nnls_column_position_ptr(statePtr);
+  const muPtr = wasm.nnls_mu_ptr(statePtr);
+  const zPrevPtr = wasm.nnls_z_prev_ptr(statePtr);
   const reconPtr = F > 0 ? wasm.nnls_alloc_f32(F) : 0;
   if (F > 0 && reconPtr === 0) throw new Error("nnls_alloc_f32 failed");
 
@@ -174,7 +193,10 @@ function wrapSolver(
       h: new Float64Array(buffer, hPtr, K),
       subsetIdx: new Int32Array(buffer, subsetIdxPtr, SUBSET_CAP),
       subsetH: new Float64Array(buffer, subsetHPtr, SUBSET_CAP),
-      stats: new Float64Array(buffer, statsPtr, 8),
+      stats: new Float64Array(buffer, statsPtr, 9),
+      columnPosition: K > 0 ? new Int32Array(buffer, columnPtr, K) : new Int32Array(),
+      mu: K > 0 ? new Float64Array(buffer, muPtr, K) : new Float64Array(),
+      zPrev: K > 0 ? new Float64Array(buffer, zPrevPtr, K) : new Float64Array(),
       recon: F > 0 ? new Float32Array(buffer, reconPtr, F) : new Float32Array(),
     };
     return views;
@@ -201,9 +223,28 @@ function wrapSolver(
       live();
       wasm.nnls_set_noise_norm(state, norm);
     },
+    setTemporal(params: TemporalParams | null) {
+      const current = refresh();
+      if (!params || params.mu.length === 0 || K === 0) {
+        wasm.nnls_set_temporal_count(state, 0);
+        return;
+      }
+      const count = Math.min(K, params.mu.length, params.zPrev.length);
+      current.columnPosition.fill(-1);
+      const mapped = Math.min(K, params.columnPosition.length);
+      for (let column = 0; column < mapped; column++) {
+        const position = Number(params.columnPosition[column] ?? -1);
+        current.columnPosition[column] = Number.isInteger(position) ? position : -1;
+      }
+      for (let position = 0; position < count; position++) {
+        current.mu[position] = Number(params.mu[position] ?? 0);
+        current.zPrev[position] = Number(params.zPrev[position] ?? 0);
+      }
+      wasm.nnls_set_temporal_count(state, count);
+    },
     solve(params: SolverParams, warm: boolean): SolveResult {
       const current = refresh();
-      const mode = params.lambdaMode === "relative" ? 0 : 1;
+      const mode = params.lambdaMode === "relative" ? 0 : params.lambdaMode === "absolute" ? 1 : 2;
       const code = wasm.nnls_solve(
         state,
         mode,
@@ -224,9 +265,10 @@ function wrapSolver(
         normB2: current.stats[5] ?? 0,
         residual2: current.stats[6] ?? 0,
         solveMs: current.stats[7] ?? 0,
+        temporal: current.stats[8] ?? 0,
       };
     },
-    solveSubset(indices: ArrayLike<number>, lambda: number): SubsetResult {
+    solveSubset(indices: ArrayLike<number>, lambda: number, options?: SubsetSolveOptions): SubsetResult {
       const current = refresh();
       const n = indices.length;
       if (!Number.isInteger(n) || n < 0 || n > SUBSET_CAP) {
@@ -242,13 +284,15 @@ function wrapSolver(
         current.subsetIdx[i] = index;
       }
       for (let i = 0; i < n; i++) subsetSeen[indices[i] ?? 0] = 0;
-      const code = wasm.nnls_solve_subset(state, n, lambda);
+      const code = wasm.nnls_solve_subset_ex(state, n, lambda, options?.maxSweeps ?? 100, options?.tol ?? 1e-6);
       if (code === 4) throw new Error("solveSubset failed");
       return {
         objective: current.stats[1] ?? 0,
         residual2: current.stats[6] ?? 0,
         iterations: current.stats[0] ?? 0,
         h: current.subsetH.subarray(0, n),
+        status: SOLVER_STATUS_CODES[code] ?? "invalid",
+        temporal: current.stats[8] ?? 0,
       };
     },
     reconstruct(out: Float32Array) {

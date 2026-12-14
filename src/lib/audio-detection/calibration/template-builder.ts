@@ -61,6 +61,35 @@ function percentile99(values: number[]): number {
   return Math.max(1e-9, sorted[index] ?? 0);
 }
 
+function inverseMagnitudeWeights(columns: Float32Array[], gamma: number, maxRelative: number): Float32Array {
+  const F = columns[0]?.length ?? 0;
+  const mean = new Float64Array(F);
+  for (const column of columns) {
+    for (let bin = 0; bin < F; bin++) mean[bin] += Math.abs(column[bin] ?? 0);
+  }
+  if (columns.length > 0) {
+    for (let bin = 0; bin < F; bin++) mean[bin] /= columns.length;
+  }
+  const epsilon = 1e-3 * medianOf(Float32Array.from(mean)) || 1e-8;
+  const weights = new Float32Array(F);
+  for (let bin = 0; bin < F; bin++) weights[bin] = (mean[bin] + epsilon) ** -Math.max(0, gamma);
+  let min = Infinity;
+  let max = 0;
+  for (let bin = 0; bin < F; bin++) {
+    if (weights[bin] < min) min = weights[bin];
+    if (weights[bin] > max) max = weights[bin];
+  }
+  const cap = Math.max(min, 1e-12) * Math.max(1, maxRelative);
+  if (max > cap) {
+    for (let bin = 0; bin < F; bin++) weights[bin] = Math.min(weights[bin], cap);
+  }
+  const scale = medianOf(weights);
+  if (scale > 0) {
+    for (let bin = 0; bin < F; bin++) weights[bin] /= scale;
+  }
+  return weights;
+}
+
 function inverseNoiseWeights(floor: Float32Array): Float32Array {
   const epsilon = 1e-3 * medianOf(floor);
   const weights = new Float32Array(floor.length);
@@ -141,6 +170,10 @@ export async function buildDictionary(
   const { feature, calibration } = input;
   const { binLo, binHi, F } = featureBinRange(feature);
   const fingerprint = await featureFingerprint(feature);
+  const identityFingerprint =
+    feature.weighting === "inverse-magnitude"
+      ? await featureFingerprint({ ...feature, weighting: "identity" })
+      : fingerprint;
   const warnings: string[] = [];
   const floor = input.noise.floor && input.noise.floor.length === F ? input.noise.floor : null;
   if (input.noise.floor && !floor) warnings.push("noise-floor-length");
@@ -152,7 +185,12 @@ export async function buildDictionary(
   }
 
   const accepted = input.plucks
-    .filter((pluck) => pluck.accepted && pluck.featureFingerprint === fingerprint)
+    .filter(
+      (pluck) =>
+        pluck.accepted &&
+        (pluck.featureFingerprint === fingerprint ||
+          (feature.weighting === "inverse-magnitude" && pluck.featureFingerprint === identityFingerprint)),
+    )
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const byPosition = new Map<string, typeof accepted>();
@@ -223,6 +261,19 @@ export async function buildDictionary(
       for (const pluck of plucks) usedPluckIds.add(pluck.id);
       positionKeys.push(key);
       positionSlots.push(slots);
+    }
+  }
+
+  if (feature.weighting === "inverse-magnitude" && columns.length > 0) {
+    weights = inverseMagnitudeWeights(columns, feature.whiteningGamma, feature.maxRelativeWeight);
+    for (let index = 0; index < columns.length; index++) {
+      const column = columns[index];
+      for (let bin = 0; bin < F; bin++) column[bin] *= weights[bin];
+      const norm = l2(column);
+      norms[index] = norm;
+      if (norm > 1e-12) {
+        for (let bin = 0; bin < F; bin++) column[bin] /= norm;
+      }
     }
   }
 

@@ -1,8 +1,8 @@
 import { wrap, type DBSchema, type IDBPDatabase } from "idb";
-import type { AudioRecord, CompiledDictionary, PluckRecord, ProfileRecord, SessionRecord, TraceRecord } from "./schema";
+import type { AudioRecord, CompiledDictionary, DetectorProfileRecord, PluckRecord, ProfileRecord, SessionRecord, TraceRecord } from "./schema";
 
 export const DB_NAME = "mesician-detector";
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 
 export interface DetectorDB extends DBSchema {
   profiles: { key: string; value: ProfileRecord; indexes: { byUpdated: string } };
@@ -19,6 +19,7 @@ export interface DetectorDB extends DBSchema {
   };
   sessions: { key: string; value: SessionRecord; indexes: { byProfile: string } };
   traces: { key: string; value: TraceRecord; indexes: { byProfile: string; byCreated: string } };
+  detectorProfiles: { key: string; value: DetectorProfileRecord; indexes: { byUpdated: string } };
 }
 
 export type StorageErrorCode = "quota" | "unavailable" | "blocked" | "version" | "not-found" | "unknown";
@@ -89,6 +90,10 @@ function upgradeDatabase(database: IDBPDatabase<DetectorDB>, oldVersion: number)
     const traces = database.createObjectStore("traces", { keyPath: "id" });
     traces.createIndex("byProfile", "profileId");
     traces.createIndex("byCreated", "createdAt");
+  }
+  if (oldVersion < 2) {
+    const detectorProfiles = database.createObjectStore("detectorProfiles", { keyPath: "id" });
+    detectorProfiles.createIndex("byUpdated", "updatedAt");
   }
 }
 

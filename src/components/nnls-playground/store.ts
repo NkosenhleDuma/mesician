@@ -2,7 +2,7 @@
 
 import { useReducer, useRef, useState, type MutableRefObject } from "react";
 import type { BasicPitchAdapter } from "@/lib/audio-detection/detector/basic-pitch-adapter";
-import type { DetectorEvent, DetectorStatusInfo, FrameSummary } from "@/lib/audio-detection/detector/detector";
+import { isNoteEvent, type DetectorEvent, type DetectorStatusInfo, type FrameSummary } from "@/lib/audio-detection/detector/detector";
 import type { NnlsDetector } from "@/lib/audio-detection/detector/nnls-detector";
 import type { CellKey } from "@/lib/audio-detection/profiles/schema";
 import {
@@ -10,6 +10,7 @@ import {
   type DetectorConfig,
   type SolverConfig,
 } from "@/lib/audio-detection/shared/config";
+import { LEGACY_PRESET_ID } from "@/lib/audio-detection/shared/detector-settings";
 import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
 
 export const LIVE_RING_CAPACITY = 600;
@@ -194,7 +195,7 @@ export type ActiveNote = {
 export function activeNotesAt(events: readonly DetectorEvent[], timeMs: number): ActiveNote[] {
   const open = new Map<string, ActiveNote>();
   for (const event of events) {
-    if (event.type === "chord") continue;
+    if (!isNoteEvent(event)) continue;
     if (event.type === "note_off") {
       const end = event.note.endMs ?? event.note.startMs;
       if (end <= timeMs) open.delete(event.note.id);
@@ -250,6 +251,9 @@ export type TraceView = {
   backend: SolverBackendName;
   profileId?: string;
   dictionaryId?: string;
+  guitarProfileId?: string;
+  detectorProfileId?: string;
+  detectorRevision?: number;
   traceKey: string;
   createdAt?: string;
   /** M4 annotation slot. */
@@ -275,11 +279,17 @@ export type PlaygroundState = {
   traceId?: string;
   selectedFrame?: number;
   selectedCell?: CellKey;
-  heatmap: { scale: "absolute" | "relative"; layer: "raw" | "filtered" };
+  heatmap: { scale: "absolute" | "relative"; layer: "raw" | "filtered"; source: "raw" | "refit" | "tracked" };
   backend: SolverConfig["backend"];
   compareBasicPitch: boolean;
   captureSpectra: boolean;
   config: DetectorConfig;
+  savedConfig: DetectorConfig;
+  detectorProfileId: string;
+  detectorDirty: boolean;
+  configEpoch: number;
+  configRevision: number;
+  appliedRevision: number;
   error?: string;
   progress?: { done: number; total: number };
   tab: PlaygroundTab;
@@ -304,26 +314,38 @@ export type PlaygroundAction =
   | { type: "setBackend"; backend: SolverConfig["backend"] }
   | { type: "setCompareBasicPitch"; compareBasicPitch: boolean }
   | { type: "setCaptureSpectra"; captureSpectra: boolean }
-  | { type: "setConfig"; config: DetectorConfig }
+  | { type: "setConfig"; config: DetectorConfig; dirty?: boolean }
+  | { type: "setDetectorProfile"; id: string; config: DetectorConfig }
   | { type: "setError"; error?: string }
   | { type: "setProgress"; progress?: { done: number; total: number } }
   | { type: "setTab"; tab: PlaygroundTab }
   | { type: "setSelection"; selection?: { from: number; to: number } };
 
+function cloneConfig(config: DetectorConfig): DetectorConfig {
+  return {
+    feature: { ...config.feature },
+    solver: { ...config.solver },
+    decoder: { ...config.decoder },
+    tracker: { ...config.tracker },
+  };
+}
+
 export function initialPlaygroundState(): PlaygroundState {
+  const config = cloneConfig(DEFAULT_DETECTOR_CONFIG);
   return {
     runState: "idle",
     mode: "live",
-    heatmap: { scale: "absolute", layer: "raw" },
+    heatmap: { scale: "absolute", layer: "raw", source: "raw" },
     backend: DEFAULT_DETECTOR_CONFIG.solver.backend,
     compareBasicPitch: false,
     captureSpectra: true,
-    config: {
-      feature: { ...DEFAULT_DETECTOR_CONFIG.feature },
-      solver: { ...DEFAULT_DETECTOR_CONFIG.solver },
-      decoder: { ...DEFAULT_DETECTOR_CONFIG.decoder },
-      tracker: { ...DEFAULT_DETECTOR_CONFIG.tracker },
-    },
+    config,
+    savedConfig: cloneConfig(config),
+    detectorProfileId: LEGACY_PRESET_ID,
+    detectorDirty: false,
+    configEpoch: 0,
+    configRevision: 0,
+    appliedRevision: 0,
     tab: "heatmap",
     compareOpen: false,
     profilesOpen: false,
@@ -353,13 +375,33 @@ export function playgroundReducer(state: PlaygroundState, action: PlaygroundActi
     case "setHeatmap":
       return { ...state, heatmap: { ...state.heatmap, ...action.heatmap } };
     case "setBackend":
-      return { ...state, backend: action.backend, config: { ...state.config, solver: { ...state.config.solver, backend: action.backend } } };
+      return {
+        ...state,
+        backend: action.backend,
+        config: { ...state.config, solver: { ...state.config.solver, backend: action.backend } },
+        detectorDirty: action.backend !== state.savedConfig.solver.backend || state.detectorDirty,
+      };
     case "setCompareBasicPitch":
       return { ...state, compareBasicPitch: action.compareBasicPitch };
     case "setCaptureSpectra":
       return { ...state, captureSpectra: action.captureSpectra };
     case "setConfig":
-      return { ...state, config: action.config, backend: action.config.solver.backend };
+      return {
+        ...state,
+        config: action.config,
+        backend: action.config.solver.backend,
+        detectorDirty: action.dirty ?? state.detectorDirty,
+      };
+    case "setDetectorProfile":
+      return {
+        ...state,
+        detectorProfileId: action.id,
+        config: action.config,
+        savedConfig: cloneConfig(action.config),
+        backend: action.config.solver.backend,
+        detectorDirty: false,
+        configEpoch: state.configEpoch + 1,
+      };
     case "setError":
       return { ...state, error: action.error, runState: action.error ? "error" : state.runState };
     case "setProgress":

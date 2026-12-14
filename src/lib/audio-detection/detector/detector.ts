@@ -13,7 +13,12 @@ export type DetectorEvent =
   | { type: "note_on"; note: DetectorNote }
   | { type: "note_update"; note: DetectorNote }
   | { type: "note_off"; note: DetectorNote }
-  | { type: "chord"; chord: ChordEvent };
+  | { type: "chord"; chord: ChordEvent }
+  | { type: "detector_discontinuity"; timeMs: number; reason: "config" | "profile" | "hop" };
+
+export function isNoteEvent(event: DetectorEvent): event is Extract<DetectorEvent, { note: DetectorNote }> {
+  return event.type === "note_on" || event.type === "note_update" || event.type === "note_off";
+}
 
 export type PitchHypothesis = {
   midi: number;
@@ -34,6 +39,9 @@ export type CompactPosition = {
   sustainShare?: number;
   /** Set when this position was part of a decoder refit. */
   refitDelta?: number | null;
+  /** Normalised cost(alternative) − cost(selected). Absent when unknown. */
+  costMargin?: number | null;
+  removalFitGain?: number | null;
 };
 
 /** Compact per-frame record. `AnalysisFrame` remains the detailed superset used later for traces. */
@@ -55,6 +63,17 @@ export interface FrameSummary {
   pitches: PitchHypothesis[];
   /** Tracker time is included in `decodeMs`. */
   timings: FrameTimings;
+  refitActivations?: Float32Array;
+  searchIncomplete?: boolean;
+  refitCount?: number;
+  tracked?: Array<{
+    string: number;
+    fret: number | null;
+    phase: "idle" | "pending" | "active" | "releasing";
+    provisional: boolean;
+    noteId?: string;
+  }>;
+  objectiveParts?: { residual: number; lambda: number; temporal: number };
 }
 
 export type DetectorStatusInfo = {
@@ -72,6 +91,7 @@ export type DetectorEventMap = {
   note_update: DetectorNote;
   note_off: DetectorNote;
   chord: ChordEvent;
+  detector_discontinuity: { timeMs: number; reason: "config" | "profile" | "hop" };
   frame: FrameSummary;
   status: DetectorStatusInfo;
   error: { stage: string; message: string };

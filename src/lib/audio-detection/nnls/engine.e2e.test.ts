@@ -93,7 +93,7 @@ async function solverFor(kind: "ts" | "wasm-simd", dictionary: CompiledDictionar
 function notesOf(events: DetectorEvent[], type: DetectorEvent["type"]): DetectorNote[] {
   const out: DetectorNote[] = [];
   for (const event of events) {
-    if (event.type === type && event.type !== "chord") out.push(event.note);
+    if (event.type === type && event.type !== "chord" && event.type !== "detector_discontinuity") out.push(event.note);
   }
   return out;
 }
@@ -107,6 +107,7 @@ function signature(event: DetectorEvent): string {
   if (event.type === "chord") {
     return `chord:${event.chord.noteIds.join(",")}:${Math.round(event.chord.startMs)}:${Math.round(event.chord.spreadMs)}`;
   }
+  if (event.type === "detector_discontinuity") return `discontinuity:${event.reason}:${Math.round(event.timeMs)}`;
   const note = event.note;
   const place = note.position ? `${note.position.string}:${note.position.fret}` : "";
   const alts = (note.alternatives ?? [])
@@ -258,7 +259,7 @@ function settledNotes(events: DetectorEvent[]): DetectorNote[] {
   const byId = new Map<string, DetectorNote>();
   const order: string[] = [];
   for (const event of events) {
-    if (event.type === "chord") continue;
+    if (event.type === "chord" || event.type === "detector_discontinuity") continue;
     if (event.type === "note_on") {
       order.push(event.note.id);
       byId.set(event.note.id, event.note);

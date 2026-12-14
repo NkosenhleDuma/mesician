@@ -42,6 +42,7 @@ const OFFLINE_BATCH = 256;
 const TELEMETRY_MS = 1000;
 
 let config: DetectorConfig = DEFAULT_DETECTOR_CONFIG;
+let requestedConfigRevision = 0;
 let wasmBaseUrl = "/wasm";
 let binLo = featureBinRange(config.feature).binLo;
 let inited = false;
@@ -139,6 +140,11 @@ let windowSolves = 0;
 let windowMaxIter = 0;
 let windowBudget = 0;
 let windowSilent = 0;
+let windowRefits = 0;
+let windowIncomplete = 0;
+let windowResidual = 0;
+let windowLambda = 0;
+let windowTemporal = 0;
 
 function post(message: WorkerOutbound, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) self.postMessage(message, transfer);
@@ -382,6 +388,7 @@ function ensureFrontend(): FeatureFrontend | null {
 
 function buildLiveEngine(): void {
   if (!compiled || !liveProfile || !liveSolver || !(sourceRate > 0)) return;
+  const replacing = engine != null;
   engine = new DetectionEngine({
     dictionary: compiled,
     profile: liveProfile,
@@ -395,6 +402,11 @@ function buildLiveEngine(): void {
     now: () => performance.now(),
   });
   engine.setSampleTap(onAnalysisSamples);
+  if (replacing) {
+    const event: DetectorEvent = { type: "detector_discontinuity", timeMs: lastFrameMs, reason: "profile" };
+    post({ type: "event", event });
+    if (recording) recording.events.push(cloneEvent(event));
+  }
 }
 
 function liveSinks(): EngineSinks {
@@ -413,6 +425,11 @@ function liveSinks(): EngineSinks {
       noteFeatureMs(summary.timings.featureMs);
       noteSolver({ solveMs: summary.timings.solverMs, status: summary.solverStatus });
       noteDecodeMs(summary.timings.decodeMs);
+      windowRefits += summary.refitCount ?? 0;
+      if (summary.searchIncomplete) windowIncomplete += 1;
+      windowResidual += summary.objectiveParts?.residual ?? 0;
+      windowLambda += summary.objectiveParts?.lambda ?? 0;
+      windowTemporal += summary.objectiveParts?.temporal ?? 0;
       pendingSummary = summary;
     },
     onFrameData(_frameIndex, h, features, activations, span) {
@@ -513,12 +530,22 @@ function publishTelemetry(): void {
     budgetRate: rate(windowBudget),
     silentRate: rate(windowSilent),
     backend: reportedBackend,
+    refitCount: windowRefits,
+    searchIncompleteFrames: windowIncomplete,
+    objectiveResidual: windowResidual,
+    objectiveLambda: windowLambda,
+    objectiveTemporal: windowTemporal,
   });
   framesThisSecond = 0;
   windowSolves = 0;
   windowMaxIter = 0;
   windowBudget = 0;
   windowSilent = 0;
+  windowRefits = 0;
+  windowIncomplete = 0;
+  windowResidual = 0;
+  windowLambda = 0;
+  windowTemporal = 0;
   maxPending = pending.length;
   lastTelemetry = now;
 }
@@ -752,7 +779,9 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
     }
     case "setConfig": {
       if (!requireInit("setConfig")) return;
-      void enqueueInstall(() => applyRuntimeConfig(msg.config)).catch((err) => fail("setConfig", err));
+      const revision = msg.revision != null && msg.revision > 0 ? msg.revision : ++requestedConfigRevision;
+      if (revision > requestedConfigRevision) requestedConfigRevision = revision;
+      void enqueueInstall(() => applyRuntimeConfig(msg.config, revision)).catch((err) => fail("setConfig", err));
       return;
     }
     case "startLive": {
@@ -1292,7 +1321,13 @@ function estimateOfflineFrames(pcmLength: number, sampleRate: number, hop: numbe
   return Math.max(1, Math.ceil((pcmLength * analysisRate) / sampleRate / hop) + 4);
 }
 
-async function applyRuntimeConfig(partial: DeepPartial<DetectorConfig>): Promise<void> {
+function publishConfig(revision: number): void {
+  if (revision > 0 && revision < requestedConfigRevision) return;
+  post({ type: "configApplied", revision, config });
+}
+
+async function applyRuntimeConfig(partial: DeepPartial<DetectorConfig>, revision = 0): Promise<void> {
+  if (revision > 0 && revision < requestedConfigRevision) return;
   const previous = config;
   const next = mergeDetectorConfig(previous, partial);
   const featureChanged = canonicalFeatureJson(next.feature) !== canonicalFeatureJson(previous.feature);
@@ -1309,6 +1344,7 @@ async function applyRuntimeConfig(partial: DeepPartial<DetectorConfig>): Promise
       engine?.setRuntimeConfig({ solver: runtime.solver, decoder: runtime.decoder, tracker: runtime.tracker });
       if (runtime.solver.backend !== previous.solver.backend && dictionaryColumns) await reinstallSolver();
       fail("config", new Error("feature change requires rebuild"));
+      publishConfig(revision);
       return;
     }
   }
@@ -1330,6 +1366,7 @@ async function applyRuntimeConfig(partial: DeepPartial<DetectorConfig>): Promise
     await reinstallSolver();
   }
   if (live && !engine) ensureFrontend();
+  publishConfig(revision);
 }
 
 async function reinstallSolver(): Promise<void> {

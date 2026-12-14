@@ -33,8 +33,11 @@ export type WorkerInbound =
   | { type: "detachCapture" }
   /** Replace the capture gain and rebuild the front-end on the next chunk. */
   | { type: "setInputGain"; inputGain: number }
-  /** Merge into the current detector config. */
-  | { type: "setConfig"; config: DeepPartial<DetectorConfig> }
+  /**
+   * Merge into the current detector config.
+   * `revision` lets the worker ignore a reply that a newer request has already superseded.
+   */
+  | { type: "setConfig"; config: DeepPartial<DetectorConfig>; revision?: number }
   /** Begin emitting frames from the attached capture. */
   | { type: "startLive" }
   /** Stop emitting frames. Capture buffers are still recycled. */
@@ -182,6 +185,11 @@ export type WorkerOutbound =
       silentRate: number;
       /** Backend of the live solver, or the init probe before a dictionary is loaded. */
       backend: SolverBackendName;
+      refitCount?: number;
+      searchIncompleteFrames?: number;
+      objectiveResidual?: number;
+      objectiveLambda?: number;
+      objectiveTemporal?: number;
     }
   /** `loadSyntheticDictionary` finished. `backend` is the one that was instantiated. */
   | { type: "dictionaryLoaded"; requestId: number; K: number; backend: SolverBackendName }
@@ -226,6 +234,8 @@ export type WorkerOutbound =
   | { type: "recordingLimit" }
   /** A handler failed. The worker keeps running. */
   | { type: "error"; stage: string; message: string; requestId?: number }
+  /** The worker applied a `setConfig` on the install queue. `config` is the effective snapshot. */
+  | { type: "configApplied"; revision: number; config: DetectorConfig }
   /** `measureNoise` finished. `spectrum`, `frames`, and `pcm` are transferred. */
   | {
       type: "noise";

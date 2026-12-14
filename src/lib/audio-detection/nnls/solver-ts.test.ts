@@ -169,4 +169,52 @@ describe("createTsSolver", () => {
     expect(result.status).toBe("budget");
     expect(result.iterations).toBe(1);
   });
+
+  it("matches the unregularised solve when mu is zero", () => {
+    const plain = createTsSolver(2, 2, () => 0);
+    const timed = createTsSolver(2, 2, () => 0);
+    const columns = new Float32Array([1, 0, 0, 1]);
+    plain.dictionary().set(columns);
+    timed.dictionary().set(columns);
+    plain.loadDictionary();
+    timed.loadDictionary();
+    plain.observation().set([0.4, 0.7]);
+    timed.observation().set([0.4, 0.7]);
+    timed.setTemporal({ mu: [0, 0], zPrev: [1, 1], columnPosition: [0, 1] });
+    const left = plain.solve(params(), false);
+    const right = timed.solve(params(), false);
+    expect(right.objective).toBeCloseTo(left.objective, 10);
+    expect(timed.solution()[0]).toBeCloseTo(plain.solution()[0], 10);
+    expect(timed.solution()[1]).toBeCloseTo(plain.solution()[1], 10);
+    expect(right.temporal ?? 0).toBe(0);
+  });
+
+  it("pulls a one-column solve toward the closed form 1 / (1 + mu)", () => {
+    const solver = createTsSolver(1, 1, () => 0);
+    solver.dictionary().set([1]);
+    solver.loadDictionary();
+    solver.observation().set([1]);
+    const mu = 2;
+    solver.setTemporal({ mu: [mu], zPrev: [0], columnPosition: [0] });
+    const result = solver.solve(params({ lambdaAbs: 0, tol: 1e-12 }), false);
+    const h = 1 / (1 + mu);
+    expect(solver.solution()[0]).toBeCloseTo(h, 8);
+    const temporal = 0.5 * mu * h * h;
+    const residual = 0.5 * (h - 1) * (h - 1);
+    expect(result.temporal ?? 0).toBeCloseTo(temporal, 8);
+    expect(result.objective).toBeCloseTo(residual + temporal, 8);
+  });
+
+  it("charges a removed position for leaving its previous activation", () => {
+    const solver = createTsSolver(1, 2, () => 0);
+    solver.dictionary().set([1, 0]);
+    solver.loadDictionary();
+    solver.observation().set([1]);
+    solver.solve(params({ lambdaAbs: 0 }), false);
+    const previous = 0.4;
+    solver.setTemporal({ mu: [1, 1], zPrev: [previous, 0.2], columnPosition: [0, -1] });
+    const subset = solver.solveSubset([], 0);
+    expect(subset.temporal ?? 0).toBeCloseTo(0.5 * (previous * previous + 0.2 * 0.2), 10);
+    expect(subset.objective).toBeGreaterThan(0.5);
+  });
 });

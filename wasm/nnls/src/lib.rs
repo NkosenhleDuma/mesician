@@ -9,7 +9,7 @@ use solver::State;
 
 #[no_mangle]
 pub extern "C" fn nnls_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -91,9 +91,39 @@ pub extern "C" fn nnls_solve(
 }
 
 #[no_mangle]
+pub extern "C" fn nnls_column_position_ptr(s: *mut State) -> *mut i32 {
+    state_mut(s).map(|state| state.column_position_ptr()).unwrap_or(core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn nnls_mu_ptr(s: *mut State) -> *mut f64 {
+    state_mut(s).map(|state| state.mu_ptr()).unwrap_or(core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn nnls_z_prev_ptr(s: *mut State) -> *mut f64 {
+    state_mut(s).map(|state| state.z_prev_ptr()).unwrap_or(core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn nnls_set_temporal_count(s: *mut State, positions: u32) {
+    if let Some(state) = state_mut(s) {
+        state.set_temporal_count(positions);
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nnls_solve_subset(s: *mut State, n: u32, lambda: f64) -> u32 {
     match state_mut(s) {
         Some(state) => state.solve_subset(n, lambda),
+        None => 4,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nnls_solve_subset_ex(s: *mut State, n: u32, lambda: f64, max_sweeps: u32, tol: f64) -> u32 {
+    match state_mut(s) {
+        Some(state) => state.solve_subset_limited(n, lambda, max_sweeps, tol),
         None => 4,
     }
 }

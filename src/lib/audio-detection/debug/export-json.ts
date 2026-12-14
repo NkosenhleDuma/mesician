@@ -54,6 +54,7 @@ function omitEmitted<T extends { emittedAtMs: number }>(value: T): Omit<T, "emit
 
 function stripEvent(event: DetectorEvent): unknown {
   if (event.type === "chord") return { type: "chord", chord: omitEmitted(event.chord) };
+  if (event.type === "detector_discontinuity") return { type: event.type, timeMs: event.timeMs, reason: event.reason };
   return { type: event.type, note: omitEmitted(event.note) };
 }
 
@@ -117,7 +118,7 @@ export async function buildTraceExport(
   const startMs = timeRangeMs[0];
   const endMs = timeRangeMs[1];
   const events = trace.events.filter((event) => {
-    const start = event.type === "chord" ? event.chord.startMs : event.note.startMs;
+    const start = event.type === "chord" ? event.chord.startMs : event.type === "detector_discontinuity" ? event.timeMs : event.note.startMs;
     return start >= startMs && start <= endMs;
   });
   const fingerprint = dict?.featureFingerprint ?? (await featureFingerprint(trace.config.feature));

@@ -29,7 +29,7 @@ function line(cells: Array<string | number | boolean>): string {
 function confirmedAt(events: readonly DetectorEvent[], timeMs: number): Array<{ key: string }> {
   const open = new Map<string, { key: string }>();
   for (const event of events) {
-    if (event.type === "chord") continue;
+    if (event.type === "chord" || event.type === "detector_discontinuity") continue;
     if (event.type === "note_off") {
       const end = event.note.endMs ?? event.note.startMs;
       if (end <= timeMs) open.delete(event.note.id);

@@ -73,6 +73,7 @@ export class NnlsDetector implements PitchDetectorEngine {
     this.offs.push(
       this.client.on("event", (msg) => {
         if (msg.event.type === "chord") this.emitter.emit("chord", msg.event.chord);
+        else if (msg.event.type === "detector_discontinuity") this.emitter.emit("detector_discontinuity", { timeMs: msg.event.timeMs, reason: msg.event.reason });
         else this.emitter.emit(msg.event.type, msg.event.note);
       }),
     );
@@ -158,7 +159,7 @@ export class NnlsDetector implements PitchDetectorEngine {
     if (this.ownsClient) this.client.dispose();
   }
 
-  setConfig(partial: Record<string, unknown>): void {
+  setConfig(partial: Record<string, unknown>, revision?: number): void {
     let next: DetectorConfig;
     try {
       next = mergeDetectorConfig(this.config, partial as DeepPartial<DetectorConfig>);
@@ -171,7 +172,7 @@ export class NnlsDetector implements PitchDetectorEngine {
     }
     this.revertFeature = this.config.feature;
     this.config = next;
-    this.client.setConfig(partial as DeepPartial<DetectorConfig>);
+    this.client.setConfig(partial as DeepPartial<DetectorConfig>, revision);
   }
 
   setChannel(channel: ChannelSelect): void {

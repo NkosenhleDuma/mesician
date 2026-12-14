@@ -2,15 +2,18 @@ import type { IDBPDatabase, IDBPTransaction } from "idb";
 import {
   DEFAULT_CALIBRATION_CONFIG,
   DEFAULT_FEATURE_CONFIG,
+  type DetectorConfig,
   type FeatureConfig,
 } from "@/lib/audio-detection/shared/config";
 import { featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
 import type { StringNumber } from "@/lib/audio-detection/shared/types";
 import { openDetectorDb, StorageError, toStorageError, type DetectorDB } from "./db";
+import { detectorProfileApi, exportDetectorProfile, type DetectorProfileView } from "./detector-profiles";
 import type {
   AudioRecord,
   CellKey,
   CompiledDictionary,
+  DetectorProfileRecord,
   PluckRecord,
   ProfileRecord,
   SessionRecord,
@@ -68,6 +71,16 @@ export interface ProfileRepository {
   deleteTrace(id: string): Promise<void>;
   /** Writes an imported tree and derives status against `currentFingerprint`. */
   putProfileTree(tree: ImportedProfileTree, currentFingerprint: string): Promise<ProfileRecord>;
+  listDetectorProfiles(): Promise<DetectorProfileView[]>;
+  getDetectorProfile(id: string): Promise<DetectorProfileView | undefined>;
+  createDetectorProfile(input: { name: string; settings: DetectorConfig; basedOnPreset?: string; id?: string }): Promise<DetectorProfileRecord>;
+  duplicateDetectorProfile(id: string, newName?: string): Promise<DetectorProfileRecord>;
+  renameDetectorProfile(id: string, name: string): Promise<void>;
+  saveDetectorProfile(id: string, settings: DetectorConfig): Promise<DetectorProfileRecord>;
+  resetDetectorProfile(id: string): Promise<DetectorProfileRecord>;
+  deleteDetectorProfile(id: string): Promise<void>;
+  importDetectorProfile(json: string): Promise<DetectorProfileRecord>;
+  exportDetectorProfile(id: string): Promise<string>;
 }
 
 type StoreName = "profiles" | "plucks" | "audio" | "dictionaries" | "sessions" | "traces";
@@ -122,6 +135,8 @@ export function createProfileRepository(db: Promise<IDBPDatabase<DetectorDB>> = 
     if (!profile) throw notFound(`Profile ${id} not found`);
     return profile;
   }
+
+  const detectors = detectorProfileApi(database);
 
   return {
     setCurrentFingerprint(fingerprint: string | undefined): void {
@@ -484,6 +499,21 @@ export function createProfileRepository(db: Promise<IDBPDatabase<DetectorDB>> = 
           currentFingerprint = previous;
         }
       });
+    },
+
+    listDetectorProfiles: () => detectors.list(),
+    getDetectorProfile: (id) => detectors.get(id),
+    createDetectorProfile: (input) => detectors.create(input),
+    duplicateDetectorProfile: (id, newName) => detectors.duplicate(id, newName),
+    renameDetectorProfile: (id, name) => detectors.rename(id, name),
+    saveDetectorProfile: (id, settings) => detectors.save(id, settings),
+    resetDetectorProfile: (id) => detectors.reset(id),
+    deleteDetectorProfile: (id) => detectors.delete(id),
+    importDetectorProfile: (json) => detectors.importJson(json),
+    async exportDetectorProfile(id: string): Promise<string> {
+      const profile = await detectors.get(id);
+      if (!profile) throw new StorageError("not-found", `Detector profile ${id} not found`);
+      return exportDetectorProfile(profile);
     },
   };
 }

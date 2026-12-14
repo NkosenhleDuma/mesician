@@ -1,5 +1,5 @@
 import type { SolverBackendName, SolverStatus } from "@/lib/audio-detection/shared/types";
-import type { NnlsSolver, SolverParams, SolveResult, SubsetResult } from "./solver-types";
+import type { NnlsSolver, SolverParams, SolveResult, SubsetResult, SubsetSolveOptions, TemporalParams } from "./solver-types";
 
 const SUBSET_CAP = 16;
 const DIAG_EPS = 1e-12;
@@ -38,6 +38,38 @@ export function createTsSolver(
   let noiseNorm = 0;
   let cachedNormB2 = 0;
   let lastStatus: SolverStatus | "none" = "none";
+  let temporalActive = false;
+  let temporalP = 0;
+  let mu = new Float64Array(0);
+  let zPrev = new Float64Array(0);
+  let z = new Float64Array(0);
+  let columnPosition = new Int32Array(0);
+  /** Local column → global column. Null means the local index is the global index. */
+  let temporalMap: ArrayLike<number> | null = null;
+
+  function positionOf(local: number): number {
+    const global = temporalMap ? Number(temporalMap[local] ?? -1) : local;
+    if (global < 0 || global >= columnPosition.length) return -1;
+    const position = columnPosition[global] ?? -1;
+    return position >= 0 && position < temporalP ? position : -1;
+  }
+
+  function recomputeZ(coeff: Float64Array, n: number): void {
+    z.fill(0, 0, temporalP);
+    for (let i = 0; i < n; i++) {
+      const position = positionOf(i);
+      if (position >= 0) z[position] += coeff[i] ?? 0;
+    }
+  }
+
+  function temporalEnergy(): number {
+    let sum = 0;
+    for (let position = 0; position < temporalP; position++) {
+      const delta = z[position] - zPrev[position];
+      sum += mu[position] * delta * delta;
+    }
+    return 0.5 * sum;
+  }
 
   function zero(buf: Float64Array, n: number): void {
     for (let i = 0; i < n; i++) buf[i] = 0;
@@ -77,6 +109,8 @@ export function createTsSolver(
     let status: SolverStatus = "maxIter";
     let iterations = 0;
     let kkt = 0;
+    if (temporalActive) return descentTemporal(n, gram, rhs, coeff, grad, lambda, maxSweeps, tol, budgetMs, t0, qMax, checkBudget);
+
     const denom = qMax + 1e-12;
     const sweeps = maxSweeps > 0 ? maxSweeps : 0;
 
@@ -98,6 +132,71 @@ export function createTsSolver(
         if (gram[i * n + i] < DIAG_EPS) continue;
         const g = grad[i] - rhs[i] + lambda;
         const viol = coeff[i] > 0 ? Math.abs(g) : Math.max(0, -g);
+        if (viol > maxViol) maxViol = viol;
+      }
+      kkt = maxViol / denom;
+      iterations = sweep;
+      if (kkt < tol) {
+        status = "ok";
+        break;
+      }
+      if (checkBudget && now() - t0 > budgetMs) {
+        status = "budget";
+        break;
+      }
+    }
+
+    return { status, iterations, kkt };
+  }
+
+  function descentTemporal(
+    n: number,
+    gram: Float64Array,
+    rhs: Float64Array,
+    coeff: Float64Array,
+    grad: Float64Array,
+    lambda: number,
+    maxSweeps: number,
+    tol: number,
+    budgetMs: number,
+    t0: number,
+    qMax: number,
+    checkBudget: boolean,
+  ): DescentOutcome {
+    recomputeZ(coeff, n);
+    let status: SolverStatus = "maxIter";
+    let iterations = 0;
+    let kkt = 0;
+    const denom = qMax + 1e-12;
+    const sweeps = maxSweeps > 0 ? maxSweeps : 0;
+
+    for (let sweep = 1; sweep <= sweeps; sweep++) {
+      for (let i = 0; i < n; i++) {
+        const gii = gram[i * n + i] ?? 0;
+        const position = positionOf(i);
+        const weight = position >= 0 ? mu[position] : 0;
+        const curvature = gii + weight;
+        if (!(curvature > DIAG_EPS) || !Number.isFinite(curvature)) continue;
+        const pull = position >= 0 ? weight * ((z[position] ?? 0) - zPrev[position]) : 0;
+        const hNew = Math.max(0, (coeff[i] ?? 0) + ((rhs[i] ?? 0) - lambda - (grad[i] ?? 0) - pull) / curvature);
+        const delta = hNew - (coeff[i] ?? 0);
+        if (delta !== 0) {
+          coeff[i] = hNew;
+          const base = i * n;
+          for (let row = 0; row < n; row++) grad[row] += delta * (gram[base + row] ?? 0);
+          if (position >= 0) z[position] += delta;
+        }
+      }
+
+      let maxViol = 0;
+      for (let i = 0; i < n; i++) {
+        const gii = gram[i * n + i] ?? 0;
+        const position = positionOf(i);
+        const weight = position >= 0 ? mu[position] : 0;
+        if (!(gii + weight > DIAG_EPS)) continue;
+        const pull = position >= 0 ? weight * ((z[position] ?? 0) - zPrev[position]) : 0;
+        const violation = (grad[i] ?? 0) - (rhs[i] ?? 0) + lambda + pull;
+        const viol = (coeff[i] ?? 0) > 0 ? Math.abs(violation) : Math.max(0, -violation);
         if (viol > maxViol) maxViol = viol;
       }
       kkt = maxViol / denom;
@@ -196,6 +295,44 @@ export function createTsSolver(
       noiseNorm = norm;
     },
 
+    setTemporal(params: TemporalParams | null) {
+      temporalMap = null;
+      if (!params || params.mu.length === 0) {
+        temporalActive = false;
+        temporalP = 0;
+        return;
+      }
+      const count = params.mu.length;
+      if (params.zPrev.length < count) throw new Error("zPrev is shorter than mu");
+      if (mu.length < count) {
+        mu = new Float64Array(count);
+        zPrev = new Float64Array(count);
+        z = new Float64Array(count);
+      }
+      if (columnPosition.length !== K) columnPosition = new Int32Array(K);
+      columnPosition.fill(-1);
+      const mapped = Math.min(K, params.columnPosition.length);
+      for (let column = 0; column < mapped; column++) {
+        const position = Number(params.columnPosition[column] ?? -1);
+        columnPosition[column] = Number.isInteger(position) ? position : -1;
+      }
+      let any = false;
+      for (let position = 0; position < count; position++) {
+        const weight = Number(params.mu[position] ?? 0);
+        const previous = Number(params.zPrev[position] ?? 0);
+        if (!Number.isFinite(weight) || !Number.isFinite(previous) || weight < 0) {
+          temporalActive = false;
+          temporalP = 0;
+          return;
+        }
+        mu[position] = weight;
+        zPrev[position] = previous;
+        if (weight > 0) any = true;
+      }
+      temporalP = count;
+      temporalActive = any;
+    },
+
     solve(params: SolverParams, warm: boolean): SolveResult {
       const t0 = now();
       let normB2 = 0;
@@ -231,7 +368,8 @@ export function createTsSolver(
       if (K === 0) qMax = 0;
       cachedNormB2 = normB2;
 
-      const lambda = params.lambdaMode === "relative" ? params.alpha * Math.max(qMax, 0) : params.lambdaAbs;
+      const lambda =
+        params.lambdaMode === "off" ? 0 : params.lambdaMode === "relative" ? params.alpha * Math.max(qMax, 0) : params.lambdaAbs;
 
       if (warm && lastStatus !== "invalid") {
         if (hAllZero()) zero(Gh, K);
@@ -241,6 +379,7 @@ export function createTsSolver(
         zero(Gh, K);
       }
 
+      temporalMap = null;
       const ran = descent(
         K,
         G,
@@ -259,7 +398,13 @@ export function createTsSolver(
       const hq = dot(h, q, K);
       const hGh = dot(h, Gh, K);
       const sumH = sums(h, K);
-      const objective = objectiveOf(normB2, hq, hGh, lambda, sumH);
+      let temporal = 0;
+      let objective = objectiveOf(normB2, hq, hGh, lambda, sumH);
+      if (temporalActive) {
+        recomputeZ(h, K);
+        temporal = temporalEnergy();
+        objective += temporal;
+      }
       const residual2 = residualOf(normB2, hq, hGh);
       const solveMs = now() - t0;
 
@@ -289,10 +434,11 @@ export function createTsSolver(
         normB2,
         residual2,
         solveMs,
+        temporal,
       };
     },
 
-    solveSubset(indices: ArrayLike<number>, lambda: number): SubsetResult {
+    solveSubset(indices: ArrayLike<number>, lambda: number, options?: SubsetSolveOptions): SubsetResult {
       const n = indices.length;
       if (!Number.isInteger(n) || n < 0 || n > SUBSET_CAP) {
         throw new Error("solveSubset expects 0..16 indices");
@@ -323,19 +469,33 @@ export function createTsSolver(
       }
       if (n === 0) qMax = 0;
 
+      temporalMap = temporalActive ? indices : null;
+      const maxSweeps = options?.maxSweeps ?? 100;
+      const tol = options?.tol ?? 1e-6;
       const ran =
         n === 0
           ? { status: "ok" as SolverStatus, iterations: 0, kkt: 0 }
-          : descent(n, Gs, qs, subsetH, Ghs, lambda, 100, 1e-6, 0, 0, qMax, false);
+          : descent(n, Gs, qs, subsetH, Ghs, lambda, maxSweeps, tol, 0, 0, qMax, false);
 
       const hq = dot(subsetH, qs, n);
       const hGh = dot(subsetH, Ghs, n);
       const sumH = sums(subsetH, n);
+      let temporal = 0;
+      let objective = objectiveOf(cachedNormB2, hq, hGh, lambda, sumH);
+      if (temporalActive) {
+        temporalMap = indices;
+        recomputeZ(subsetH, n);
+        temporal = temporalEnergy();
+        objective += temporal;
+      }
+      temporalMap = null;
       return {
-        objective: objectiveOf(cachedNormB2, hq, hGh, lambda, sumH),
+        objective,
         residual2: residualOf(cachedNormB2, hq, hGh),
         iterations: ran.iterations,
         h: subsetH.subarray(0, n),
+        status: ran.status,
+        temporal,
       };
     },
 

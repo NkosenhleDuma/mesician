@@ -22,10 +22,19 @@ import {
 } from "@/components/nnls-playground/experiments";
 import { buildFramesCsv, buildLongCsv, buildWav } from "@/lib/audio-detection/debug/export-csv";
 import { buildTraceExport } from "@/lib/audio-detection/debug/export-json";
+import {
+  EXPERIMENTS_MIGRATED_KEY,
+  isBuiltinDetectorId,
+  readDetectorForGuitar,
+  readSelectedDetectorId,
+  writeDetectorForGuitar,
+  writeSelectedDetectorId,
+} from "@/lib/audio-detection/profiles/detector-profiles";
 import { StorageError } from "@/lib/audio-detection/profiles/db";
 import { rebuildProfile } from "@/lib/audio-detection/profiles/rebuild";
 import { createProfileRepository, type ProfileRepository } from "@/lib/audio-detection/profiles/repository";
 import type { CompiledDictionary, ProfileRecord, SessionRecord, TraceRecord } from "@/lib/audio-detection/profiles/schema";
+import type { DetectorProfileView } from "@/lib/audio-detection/profiles/detector-profiles";
 import {
   DEFAULT_CALIBRATION_CONFIG,
   DEFAULT_DETECTOR_CONFIG,
@@ -59,7 +68,8 @@ export type TelemetryMessage = Extract<WorkerOutbound, { type: "telemetry" }>;
 export type ComparePick =
   | { kind: "current" }
   | { kind: "experiment"; name: string }
-  | { kind: "backend"; backend: SolverBackendName };
+  | { kind: "backend"; backend: SolverBackendName }
+  | { kind: "detector"; id: string };
 
 export type ComparisonRun = {
   labelA: string;
@@ -92,6 +102,7 @@ export type PlaygroundApi = {
   quota: string | null;
   clearQuota: () => void;
   experiments: Experiment[];
+  detectorProfiles: DetectorProfileView[];
   comparison: ComparisonRun | null;
   traces: TraceRecord[];
   benchmark: BenchResult[] | null;
@@ -117,6 +128,11 @@ export type PlaygroundApi = {
   selectFrame: (frameIndex: number) => void;
   freezeAt: (frameIndex: number | undefined) => void;
   applyRuntime: (partial: DeepPartial<DetectorConfig>) => void;
+  flushConfig: () => void;
+  selectDetectorProfile: (id: string) => Promise<void>;
+  duplicateDetectorProfile: () => Promise<void>;
+  saveDetectorProfile: () => Promise<void>;
+  revertDetector: () => void;
   rebuildFeature: (feature: FeatureConfig) => Promise<void>;
   resetConfig: () => void;
   saveExperiment: (name: string) => void;
@@ -190,6 +206,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   const [simd, setSimd] = useState(false);
   const [quota, setQuota] = useState<string | null>(null);
   const [experiments, setExperiments] = useState<Experiment[]>([]);
+  const [detectorProfiles, setDetectorProfiles] = useState<DetectorProfileView[]>([]);
+  const detectorProfilesRef = useRef<DetectorProfileView[]>([]);
+  detectorProfilesRef.current = detectorProfiles;
   const [comparison, setComparison] = useState<ComparisonRun | null>(null);
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [benchmark, setBenchmark] = useState<BenchResult[] | null>(null);
@@ -202,6 +221,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   const opRef = useRef(false);
   const analyzeGen = useRef(0);
   const reanalyzeTimer = useRef(0);
+  const commitTimer = useRef(0);
+  const revisionRef = useRef(0);
+  const pendingHopRestart = useRef(false);
   const replayRef = useRef<{ source: AudioBufferSourceNode; ctx: AudioContext; startedAt: number; offsetMs: number } | null>(null);
   const replayOffsetRef = useRef(0);
   const finishTakeRef = useRef<(msg: RecordingMessage) => Promise<void>>(async () => {});
@@ -304,6 +326,11 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       return;
     }
     await installProfile(next);
+    const preferred = typeof localStorage === "undefined" ? undefined : readDetectorForGuitar(localStorage, next.id);
+    if (preferred && preferred !== stateRef.current.detectorProfileId) {
+      const row = await repo.getDetectorProfile(preferred);
+      if (row) adoptDetector(row.id, row.settings, next.id);
+    }
   };
 
   const stopReplay = () => {
@@ -345,6 +372,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         error: undefined,
         config: view.config,
         backend: view.config.solver.backend,
+        detectorDirty: true,
       },
     });
     configRef.current = view.config;
@@ -405,6 +433,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         backend,
         profileId: profileRef.current?.id,
         dictionaryId: dict?.id,
+        guitarProfileId: profileRef.current?.id,
+        detectorProfileId: stateRef.current.detectorProfileId,
+        detectorRevision: stateRef.current.configRevision,
         traceKey: opts.traceKey,
         createdAt: opts.createdAt,
       };
@@ -453,6 +484,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       createdAt: view.createdAt ?? new Date().toISOString(),
       source: view.source,
       profileId: view.profileId,
+      guitarProfileId: view.guitarProfileId ?? view.profileId,
+      detectorProfileId: view.detectorProfileId,
+      detectorRevision: view.detectorRevision,
       dictionaryId: view.dictionaryId,
       sourceSampleRate: view.sourceSampleRate,
       pcm: view.pcm,
@@ -577,6 +611,41 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     adoptTrace(view);
   };
 
+  const commitConfig = () => {
+    window.clearTimeout(commitTimer.current);
+    const config = configRef.current;
+    const revision = ++revisionRef.current;
+    dispatch({ type: "patch", patch: { configRevision: revision } });
+    const live = stateRef.current.runState === "live" || stateRef.current.runState === "recording";
+    if (live && detectorRef.current) {
+      detectorRef.current.setConfig(config, revision);
+      if (pendingHopRestart.current) {
+        pendingHopRestart.current = false;
+        detectorRef.current.stop();
+        detectorRef.current.start();
+      }
+    } else {
+      sessionRef.current.client?.setConfig(config, revision);
+    }
+  };
+
+  const flushConfig = () => {
+    commitConfig();
+  };
+
+  const adoptDetector = (id: string, settings: DetectorConfig, guitarId?: string) => {
+    const next = mergeDetectorConfig(settings, {});
+    configRef.current = next;
+    if (typeof localStorage !== "undefined") {
+      writeSelectedDetectorId(localStorage, id);
+      if (guitarId) writeDetectorForGuitar(localStorage, guitarId, id);
+    }
+    dispatch({ type: "setDetectorProfile", id, config: next });
+    pendingHopRestart.current = next.feature.hop !== stateRef.current.config.feature.hop;
+    commitConfig();
+    if (modeRef.current === "trace") scheduleReanalyze();
+  };
+
   const applyRuntime = (partial: DeepPartial<DetectorConfig>) => {
     let next: DetectorConfig;
     try {
@@ -589,17 +658,53 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "patch", patch: { error: "Feature changes need a dictionary rebuild." } });
       return;
     }
-    const hopChanged = next.feature.hop !== configRef.current.feature.hop;
+    if (next.feature.hop !== configRef.current.feature.hop) pendingHopRestart.current = true;
     configRef.current = next;
-    dispatch({ type: "setConfig", config: next });
-    const live = stateRef.current.runState === "live" || stateRef.current.runState === "recording";
-    if (live && detectorRef.current) {
-      detectorRef.current.setConfig(partial);
-      if (hopChanged) {
-        detectorRef.current.stop();
-        detectorRef.current.start();
-      }
+    const dirty = JSON.stringify(next) !== JSON.stringify(stateRef.current.savedConfig);
+    dispatch({ type: "setConfig", config: next, dirty });
+    window.clearTimeout(commitTimer.current);
+    commitTimer.current = window.setTimeout(commitConfig, 150);
+    if (modeRef.current === "trace") scheduleReanalyze();
+  };
+
+  const selectDetectorProfile = async (id: string) => {
+    const row = await repo.getDetectorProfile(id);
+    if (!row) {
+      dispatch({ type: "patch", patch: { error: "Detector profile not found." } });
+      return;
     }
+    adoptDetector(row.id, row.settings, profileRef.current?.id);
+  };
+
+  const duplicateDetectorProfile = async () => {
+    const current = stateRef.current;
+    const source = detectorProfilesRef.current.find((row) => row.id === current.detectorProfileId);
+    const name = `${source?.name ?? "Detector"} copy`;
+    const row = await repo.createDetectorProfile({
+      name,
+      settings: configRef.current,
+      basedOnPreset: source?.builtin ? source.id : source?.basedOnPreset,
+    });
+    setDetectorProfiles(await repo.listDetectorProfiles());
+    adoptDetector(row.id, row.settings, profileRef.current?.id);
+  };
+
+  const saveDetectorProfile = async () => {
+    const current = stateRef.current;
+    if (isBuiltinDetectorId(current.detectorProfileId)) {
+      await duplicateDetectorProfile();
+      return;
+    }
+    const row = await repo.saveDetectorProfile(current.detectorProfileId, configRef.current);
+    setDetectorProfiles(await repo.listDetectorProfiles());
+    adoptDetector(row.id, row.settings, profileRef.current?.id);
+  };
+
+  const revertDetector = () => {
+    const saved = stateRef.current.savedConfig;
+    configRef.current = saved;
+    dispatch({ type: "setConfig", config: saved, dirty: false });
+    commitConfig();
     if (modeRef.current === "trace") scheduleReanalyze();
   };
 
@@ -922,7 +1027,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "setConfig", config: next });
       await client.loadDictionary(dict);
       rememberDictionary(dict);
-      if (detectorRef.current) detectorRef.current.setConfig({ feature });
+      if (detectorRef.current) commitConfig();
       const updated = await repo.getProfile(current.id);
       if (updated) await installProfile(updated);
       dispatch({ type: "setProgress", progress: undefined });
@@ -935,17 +1040,14 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
 
   const applyLoadedConfig = (next: DetectorConfig) => {
     const featureChanged = canonicalFeatureJson(next.feature) !== canonicalFeatureJson(configRef.current.feature);
+    pendingHopRestart.current = next.feature.hop !== stateRef.current.config.feature.hop;
     configRef.current = next;
-    dispatch({ type: "setConfig", config: next });
-    const live = stateRef.current.runState === "live" || stateRef.current.runState === "recording";
-    if (live && detectorRef.current) {
-      detectorRef.current.setConfig({
-        solver: next.solver,
-        decoder: next.decoder,
-        tracker: next.tracker,
-        feature: { hop: next.feature.hop },
-      });
-    }
+    dispatch({
+      type: "setConfig",
+      config: next,
+      dirty: JSON.stringify(next) !== JSON.stringify(stateRef.current.savedConfig),
+    });
+    commitConfig();
     if (featureChanged) {
       dispatch({ type: "patch", patch: { error: "Feature settings differ. Rebuild the dictionary to use them." } });
       return;
@@ -1000,6 +1102,12 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         backend: pick.backend,
         label: pick.backend,
       };
+    }
+    if (pick.kind === "detector") {
+      const found = detectorProfilesRef.current.find((row) => row.id === pick.id);
+      if (!found) throw new Error(`Missing detector profile ${pick.id}`);
+      const backend = found.settings.solver.backend === "auto" ? undefined : found.settings.solver.backend;
+      return { config: found.settings, backend, label: found.name };
     }
     const found = experiments.find((item) => item.name === pick.name);
     if (!found) throw new Error(`Missing experiment ${pick.name}`);
@@ -1117,6 +1225,43 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      if (typeof localStorage === "undefined") return;
+      if (!localStorage.getItem(EXPERIMENTS_MIGRATED_KEY)) {
+        for (const item of loadExperiments(localStorage)) {
+          try {
+            await repo.createDetectorProfile({ name: item.name, settings: item.config });
+          } catch {
+            /* The original experiment key stays in place. */
+          }
+        }
+        localStorage.setItem(EXPERIMENTS_MIGRATED_KEY, "1");
+      }
+      const rows = await repo.listDetectorProfiles();
+      if (cancelled) return;
+      setDetectorProfiles(rows);
+      const selected = rows.find((row) => row.id === readSelectedDetectorId(localStorage)) ?? rows[0];
+      if (selected) adoptDetector(selected.id, selected.settings);
+    })();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(commitTimer.current);
+    };
+    // Load the saved detector once. adoptDetector is recreated each render and must not retrigger this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo]);
+
+  useEffect(() => {
+    const client = session.client;
+    if (!client) return;
+    return client.on("configApplied", (msg) => {
+      if (msg.revision < revisionRef.current) return;
+      dispatch({ type: "patch", patch: { appliedRevision: msg.revision } });
+    });
+  }, [session.client, dispatch]);
+
+  useEffect(() => {
     let raf = 0;
     let last = 0;
     const loop = (now: number) => {
@@ -1170,6 +1315,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     quota,
     clearQuota: () => setQuota(null),
     experiments,
+    detectorProfiles,
     comparison,
     traces,
     benchmark,
@@ -1212,6 +1358,11 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     selectFrame,
     freezeAt,
     applyRuntime,
+    flushConfig,
+    selectDetectorProfile,
+    duplicateDetectorProfile,
+    saveDetectorProfile,
+    revertDetector,
     rebuildFeature,
     resetConfig,
     saveExperiment,

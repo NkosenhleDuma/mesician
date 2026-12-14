@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { ghostButtonClass } from "@/components/nnls-calibrate/ui";
+import { dictionarySimilarity } from "@/lib/audio-detection/nnls/similarity";
 import { fmt } from "./colors";
 import { usePlayground } from "./context";
 import { Panel } from "./Panel";
@@ -37,6 +38,11 @@ export function TelemetryPanel() {
     ["maxIter rate", fmt(telemetry?.maxIterRate, 2)],
     ["Budget rate", fmt(telemetry?.budgetRate, 2)],
     ["Silent rate", fmt(telemetry?.silentRate, 2)],
+    ["Refits", String(telemetry?.refitCount ?? api.displayedSummary()?.refitCount ?? "—")],
+    ["Search incomplete", String(telemetry?.searchIncompleteFrames ?? (api.displayedSummary()?.searchIncomplete ? 1 : 0))],
+    ["Objective residual", fmt(telemetry?.objectiveResidual ?? api.displayedSummary()?.objectiveParts?.residual, 3)],
+    ["Objective lambda", fmt(telemetry?.objectiveLambda ?? api.displayedSummary()?.objectiveParts?.lambda, 3)],
+    ["Objective temporal", fmt(telemetry?.objectiveTemporal ?? api.displayedSummary()?.objectiveParts?.temporal, 3)],
     ["UI heatmap ms", fmt(draw.heatmap, 2)],
     ["UI draw ms", fmt(draw.total, 2)],
     ["Context Hz", api.session.audioContext ? String(api.session.audioContext.sampleRate) : "—"],
@@ -61,6 +67,16 @@ export function TelemetryPanel() {
           </div>
         ))}
       </dl>
+      {api.dictionary && api.profile ? (
+        <ul className="mt-3 max-h-40 overflow-auto text-xs text-zinc-300">
+          {dictionarySimilarity(api.dictionary, api.profile).slice(0, 12).map((row) => (
+            <li key={`${row.a}-${row.b}`}>
+              {row.a} ~ {row.b} cosine {fmt(row.cosine, 3)}
+              {row.sameMidi ? " · same MIDI" : ""}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {api.benchmark ? (
         <ul className="mt-2 text-xs text-zinc-300">
           {api.benchmark.map((row) => (

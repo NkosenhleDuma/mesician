@@ -13,6 +13,7 @@ const BACKENDS: SolverBackendName[] = ["ts", "wasm-scalar", "wasm-simd"];
 function parsePick(value: string): ComparePick {
   if (value === "current") return { kind: "current" };
   if (value.startsWith("backend:")) return { kind: "backend", backend: value.slice("backend:".length) as SolverBackendName };
+  if (value.startsWith("detector:")) return { kind: "detector", id: value.slice("detector:".length) };
   return { kind: "experiment", name: value.slice("experiment:".length) };
 }
 
@@ -25,11 +26,12 @@ export function ComparisonView() {
     { value: "current", label: "Current settings" },
     ...BACKENDS.map((backend) => ({ value: `backend:${backend}`, label: backend })),
     ...api.experiments.map((experiment) => ({ value: `experiment:${experiment.name}`, label: experiment.name })),
+    ...api.detectorProfiles.map((profile) => ({ value: `detector:${profile.id}`, label: profile.name })),
   ];
 
   return (
     <Panel title="Comparison">
-      <p className="mb-2 text-xs text-zinc-500">Basic Pitch is live-only and is left out of offline comparison.</p>
+      <p className="mb-2 text-xs text-zinc-500">One dictionary, two detector snapshots, run one after the other. Basic Pitch stays live-only.</p>
       <div className="mb-2 flex flex-wrap gap-2">
         <select className={fieldClass} value={a} onChange={(event) => setA(event.target.value)}>
           {options.map((option) => (

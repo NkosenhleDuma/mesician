@@ -13,10 +13,14 @@ export function featureBinRange(cfg: FeatureConfig): { binLo: number; binHi: num
   return { binLo, binHi, F: binHi - binLo + 1 };
 }
 
-/** Sorted feature fields plus the bin range. `hop` is excluded. */
+/**
+ * Sorted feature fields plus the bin range. `hop` is excluded.
+ * Whitening parameters join the fingerprint only for inverse-magnitude weighting,
+ * so an identity dictionary keeps the hash it was built with.
+ */
 export function canonicalFeatureJson(cfg: FeatureConfig): string {
   const { binLo, binHi, F } = featureBinRange(cfg);
-  const fields: Omit<FeatureConfig, "hop"> = {
+  const payload: Record<string, string | number | boolean> = {
     analysisRate: cfg.analysisRate,
     fftSize: cfg.fftSize,
     window: cfg.window,
@@ -28,8 +32,14 @@ export function canonicalFeatureJson(cfg: FeatureConfig): string {
     noiseSubtractFactor: cfg.noiseSubtractFactor,
     weighting: cfg.weighting,
     preprocVersion: cfg.preprocVersion,
+    binLo,
+    binHi,
+    F,
   };
-  const payload: Record<string, string | number | boolean> = { ...fields, binLo, binHi, F };
+  if (cfg.weighting === "inverse-magnitude") {
+    payload.whiteningGamma = cfg.whiteningGamma;
+    payload.maxRelativeWeight = cfg.maxRelativeWeight;
+  }
   const sorted: Record<string, string | number | boolean> = {};
   for (const key of Object.keys(payload).sort()) {
     const value = payload[key];

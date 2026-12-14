@@ -31,6 +31,8 @@ export interface SolveResult {
   residual2: number;
   /** Wall time of this `solve` call, in milliseconds. */
   solveMs: number;
+  /** `½ Σ mu (z − zPrev)²`. Zero when continuity is off. */
+  temporal?: number;
 }
 
 /** Result of a cold subset refit. `h` is a view valid until the next `solveSubset`. */
@@ -43,7 +45,26 @@ export interface SubsetResult {
   iterations: number;
   /** Length-`n` view of the subset coefficients. The main solution is left unchanged. */
   h: Float64Array;
+  /** Why the subset solve stopped. */
+  status?: SolverStatus;
+  /** Continuity energy included in `objective`. */
+  temporal?: number;
 }
+
+/** Per-frame continuity state. `mu` of all zeros leaves the objective unchanged. */
+export type TemporalParams = {
+  /** Length P. */
+  mu: ArrayLike<number>;
+  /** Length P. Previous constrained or raw position activation. */
+  zPrev: ArrayLike<number>;
+  /** Length K. Column → position index, or -1. */
+  columnPosition: ArrayLike<number>;
+};
+
+export type SubsetSolveOptions = {
+  maxSweeps?: number;
+  tol?: number;
+};
 
 /**
  * L1-regularised non-negative least squares, `min_{h≥0} ½‖Ah−b‖² + λ‖h‖₁`.
@@ -68,6 +89,11 @@ export interface NnlsSolver {
   /** L2 norm of the noise feature vector. `0` disables the silence gate. */
   setNoiseNorm(norm: number): void;
   /**
+   * Position continuity for the next `solve` and `solveSubset`.
+   * `null` or a zero `mu` reproduces the unregularised objective.
+   */
+  setTemporal(params: TemporalParams | null): void;
+  /**
    * Solves the current observation.
    * Pass `warm` for a contiguous frame (`!gapBefore`) so the previous `h` is reused.
    */
@@ -76,7 +102,7 @@ export interface NnlsSolver {
    * Cold refit on at most 16 cached columns. Uses `G` and `q` from the last full solve.
    * Does not read `A` again and does not modify `solution()`.
    */
-  solveSubset(indices: ArrayLike<number>, lambda: number): SubsetResult;
+  solveSubset(indices: ArrayLike<number>, lambda: number, options?: SubsetSolveOptions): SubsetResult;
   /** Writes `out = A h` into the first `F` entries of `out`. */
   reconstruct(out: Float32Array): void;
   /** Sets `h = 0`. */

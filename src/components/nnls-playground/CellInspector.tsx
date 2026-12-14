@@ -116,6 +116,12 @@ export function CellInspector() {
             <dt>Refit delta</dt><dd>{fmt(position?.refitDelta)}</dd>
             <dt>State</dt><dd>{position?.state ?? "below inspection"}</dd>
             <dt>Reason</dt><dd>{position?.reason ?? "—"}</dd>
+            <dt>Cost margin</dt><dd>{position?.costMargin == null ? "unknown" : fmt(position.costMargin)}</dd>
+            <dt>Removal fit gain</dt><dd>{position?.removalFitGain == null ? "unknown" : fmt(position.removalFitGain)}</dd>
+            <dt>Tracked</dt>
+            <dd>
+              {summary?.tracked?.find((item) => state.selectedCell === `${item.string}:${item.fret}`)?.phase ?? "—"}
+            </dd>
           </dl>
           <div>
             <p className="text-zinc-500">Same-pitch alternatives</p>

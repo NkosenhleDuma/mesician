@@ -57,7 +57,7 @@ files = {}
 for name in ("nnls-simd.wasm", "nnls-scalar.wasm"):
     data = (dest / name).read_bytes()
     files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
-manifest = {"abiVersion": 1, "rustc": rustc, "files": files}
+manifest = {"abiVersion": 2, "rustc": rustc, "files": files}
 (dest / "nnls-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 

@@ -3,7 +3,7 @@
 import { prepareCanvas, timedDraw } from "./canvas";
 import { usePlayground } from "./context";
 import { Panel } from "./Panel";
-import { useRef } from "react";
+import { useRef, type MouseEvent } from "react";
 import { useThrottledFrame } from "./useThrottledFrame";
 
 export function ActivationTimeline() {
@@ -63,7 +63,15 @@ export function ActivationTimeline() {
       const time1 = frames[frames.length - 1].timeMs;
       const xOf = (timeMs: number) => ((timeMs - time0) / Math.max(1, time1 - time0)) * width;
       for (const event of events) {
-        if (event.type !== "note_on" && event.type !== "note_update") continue;
+        if (event.type === "detector_discontinuity") {
+          ctx.strokeStyle = "#f87171";
+          ctx.beginPath();
+          ctx.moveTo(xOf(event.timeMs), 0);
+          ctx.lineTo(xOf(event.timeMs), plotH);
+          ctx.stroke();
+          continue;
+        }
+        if (event.type !== "note_on" && event.type !== "note_off" && event.type !== "note_update") continue;
         const position = event.note.position;
         if (!position) continue;
         const key = `${position.string}:${position.fret}`;
@@ -88,9 +96,20 @@ export function ActivationTimeline() {
     });
   }, [api.state.mode, api.state.compareBasicPitch, api.trace, api.dictionary]);
 
+  const onClick = (event: MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const frames = api.state.mode === "trace" ? api.trace?.summaries ?? [] : api.ring.frames();
+    if (frames.length === 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+    const index = Math.min(frames.length - 1, Math.floor(ratio * frames.length));
+    api.selectFrame(frames[index].frameIndex);
+  };
+
   return (
     <Panel title="Activation timeline">
-      <canvas ref={canvasRef} className="h-40 w-full" />
+      <canvas ref={canvasRef} className="h-40 w-full" onClick={onClick} />
       <p className="mt-1 text-xs text-zinc-500">
         String 1 is at the top. Verified notes are solid. Unverified notes are translucent. The blue lane is live Basic Pitch.
       </p>
