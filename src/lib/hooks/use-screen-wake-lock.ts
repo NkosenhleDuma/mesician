@@ -13,9 +13,10 @@ type NavigatorWithWakeLock = Navigator & {
 };
 
 /**
- * Keeps the screen on while `active` is true (e.g. during playback).
+ * Keeps the screen on while `active` is true.
  * Uses the Screen Wake Lock API where available (Chrome, Safari 16.4+, Firefox Android 126+).
- * Silently no-ops if unsupported or request fails.
+ * Silently no-ops if unsupported. If the first request is rejected (often until a user
+ * gesture on iOS Safari), the next pointer or key event retries the request.
  */
 export function useScreenWakeLock(active: boolean): void {
   const activeRef = useRef(active);
@@ -71,12 +72,21 @@ export function useScreenWakeLock(active: boolean): void {
       else release();
     };
 
+    const onGesture = () => {
+      if (sentinel && !sentinel.released) return;
+      void acquire();
+    };
+
     void acquire();
     document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("pointerdown", onGesture);
+    document.addEventListener("keydown", onGesture);
 
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("pointerdown", onGesture);
+      document.removeEventListener("keydown", onGesture);
       release();
     };
   }, [active]);

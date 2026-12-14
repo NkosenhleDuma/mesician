@@ -40,6 +40,11 @@ export interface DetectorNote {
   amplitude?: number;
   matchScore?: number;
   scoreKind?: ScoreKind;
+  /**
+   * Sustain-column share at emission, `h_sustain / (h_attack + h_sustain)`.
+   * Display only. The tracker gates on `matchScore`.
+   */
+  sustainShare?: number;
   /** Omitted until cents are estimated independently of the dictionary. */
   centsDeviation?: number;
   /** `performance.now()` at emission. */

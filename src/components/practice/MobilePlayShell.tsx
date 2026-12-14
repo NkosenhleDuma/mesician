@@ -87,6 +87,7 @@ export type MobilePlayShellProps = {
   getSongTime: () => number;
   onSeek: (t: number, currentTime: number) => void;
   onCanvasTap: () => void;
+  banner?: ReactNode;
   controlsPanel: ReactNode;
   speedMin: number;
   speedMax: number;
@@ -119,6 +120,7 @@ export function MobilePlayShell({
   getSongTime,
   onSeek,
   onCanvasTap,
+  banner,
   controlsPanel,
   speedMin,
   speedMax,
@@ -196,6 +198,14 @@ export function MobilePlayShell({
       <div ref={mainRef} className="flex-1 min-h-0 w-full relative">
         <div className="absolute inset-x-0 top-0 bottom-9 min-h-0">
           <div className="absolute inset-0 [&>div]:!min-h-0 h-full w-full">{highwayNode}</div>
+          {banner ? (
+            <div
+              className="absolute inset-x-2 top-2 z-20 max-w-md"
+              onClick={(event) => event.stopPropagation()}
+            >
+              {banner}
+            </div>
+          ) : null}
           <button
             type="button"
             className="absolute inset-0 z-10 cursor-pointer bg-transparent"

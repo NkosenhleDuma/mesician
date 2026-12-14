@@ -153,6 +153,8 @@ export async function exportProfile(repo: ProfileRepository, id: string, opts: E
       attackCount: pluck.attackCount,
       sustainFrames_b64: typedToB64(pluck.sustainFrames),
       sustainCount: pluck.sustainCount,
+      ...(pluck.sustainSpectrum ? { sustainSpectrum_b64: typedToB64(pluck.sustainSpectrum) } : {}),
+      ...(pluck.sustainEnvelope ? { sustainEnvelope_b64: typedToB64(pluck.sustainEnvelope) } : {}),
       ...(pluck.audioId ? { audioId: pluck.audioId } : {}),
       ...(pluck.needsRecapture !== undefined ? { needsRecapture: pluck.needsRecapture } : {}),
       createdAt: pluck.createdAt,

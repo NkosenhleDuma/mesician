@@ -162,6 +162,15 @@ function decodeFile(json: ProfileFileJson, currentFingerprint: string): ParsedPr
     }
     assertFinite(attackFrames, `Pluck ${row.id} attackFrames`);
     assertFinite(sustainFrames, `Pluck ${row.id} sustainFrames`);
+    const sustainSpectrum = row.sustainSpectrum_b64 ? b64ToFloat32(row.sustainSpectrum_b64) : undefined;
+    const sustainEnvelope = row.sustainEnvelope_b64 ? b64ToFloat32(row.sustainEnvelope_b64) : undefined;
+    if (sustainSpectrum) {
+      if (sustainSpectrum.length !== row.F) {
+        throw new Error(`Pluck ${row.id} sustainSpectrum length does not equal F`);
+      }
+      assertFinite(sustainSpectrum, `Pluck ${row.id} sustainSpectrum`);
+    }
+    if (sustainEnvelope) assertFinite(sustainEnvelope, `Pluck ${row.id} sustainEnvelope`);
     plucks.push({
       id: row.id,
       profileId: row.profileId,
@@ -178,6 +187,8 @@ function decodeFile(json: ProfileFileJson, currentFingerprint: string): ParsedPr
       attackCount: row.attackCount,
       sustainFrames,
       sustainCount: row.sustainCount,
+      ...(sustainSpectrum ? { sustainSpectrum } : {}),
+      ...(sustainEnvelope ? { sustainEnvelope } : {}),
       ...(row.audioId ? { audioId: row.audioId } : {}),
       ...(row.needsRecapture !== undefined ? { needsRecapture: row.needsRecapture } : {}),
       createdAt: row.createdAt,
@@ -264,6 +275,8 @@ function remap(file: ParsedProfileFile): ParsedProfileFile {
       quality: { ...pluck.quality },
       attackFrames: new Float32Array(pluck.attackFrames),
       sustainFrames: new Float32Array(pluck.sustainFrames),
+      ...(pluck.sustainSpectrum ? { sustainSpectrum: new Float32Array(pluck.sustainSpectrum) } : {}),
+      ...(pluck.sustainEnvelope ? { sustainEnvelope: new Float32Array(pluck.sustainEnvelope) } : {}),
     })),
     audio: file.audio.map((clip) => ({
       ...clip,

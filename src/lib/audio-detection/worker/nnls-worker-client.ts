@@ -78,6 +78,8 @@ export type CalibrationPluckResult = {
   attackCount: number;
   sustain: Float32Array;
   sustainCount: number;
+  sustainSpectrum: Float32Array;
+  sustainEnvelope: Float32Array;
   featureFingerprint: string;
 };
 
@@ -93,6 +95,8 @@ export type ExtractedPluck = {
   attackCount: number;
   sustain: Float32Array;
   sustainCount: number;
+  sustainSpectrum: Float32Array;
+  sustainEnvelope: Float32Array;
   featureFingerprint: string;
 };
 
@@ -222,6 +226,8 @@ export class NnlsWorkerClient {
         attackCount: msg.attackCount,
         sustain: msg.sustain,
         sustainCount: msg.sustainCount,
+        sustainSpectrum: msg.sustainSpectrum,
+        sustainEnvelope: msg.sustainEnvelope,
         featureFingerprint: msg.featureFingerprint,
       });
     } else if (msg.type === "extracted" && this.extractJob && msg.requestId === this.extractJob.requestId) {

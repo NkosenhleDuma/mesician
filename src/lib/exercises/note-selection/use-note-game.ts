@@ -16,6 +16,11 @@ import {
   disposeSharedBasicPitchClient,
   getSharedBasicPitchClient,
 } from "@/lib/detection/basic-pitch-detector";
+import { SCORE_CAPTION } from "@/lib/detection/display-score";
+import { readDetectorRouting, resolveNnlsProfileId } from "@/lib/detection/detector-routing";
+import { NnlsEvidenceLedger } from "@/lib/detection/nnls-evidence-ledger";
+import type { SoundingNote } from "@/lib/detection/sounding";
+import { createProfileRepository } from "@/lib/audio-detection/profiles/repository";
 
 import { NoteGameEngine } from "./game-engine";
 import { MonoPitchFallbackDetector } from "./mono-pitch-fallback";
@@ -25,9 +30,9 @@ import type { NoteGameSessionConfig, NoteGameSessionResult, NoteGameState } from
 const POLL_MS = 50;
 const DIAGNOSTICS_MS = 500;
 
-export type NoteDetectorStatus = "idle" | "loading" | "basic-pitch" | "yin-fallback" | "error";
+export type NoteDetectorStatus = "idle" | "loading" | "basic-pitch" | "yin" | "yin-fallback" | "nnls" | "error";
 
-type ActiveSource = "none" | "yin" | "basic-pitch";
+type ActiveSource = "none" | "yin" | "basic-pitch" | "nnls";
 
 const EMPTY_DIAGNOSTICS: AudioDiagnosticsSnapshot = {
   secureContext: false,
@@ -64,6 +69,8 @@ export function useNoteGame() {
   const [micError, setMicError] = useState<string | null>(null);
   const [detectorReady, setDetectorReady] = useState(false);
   const [detectorStatus, setDetectorStatusState] = useState<NoteDetectorStatus>("idle");
+  const [detectorNotice, setDetectorNotice] = useState<string | null>(null);
+  const [scoreCaption, setScoreCaption] = useState<string>(SCORE_CAPTION["basic-pitch"]);
   const [diagnostics, setDiagnostics] = useState<AudioDiagnosticsSnapshot>(EMPTY_DIAGNOSTICS);
 
   const detectorStatusRef = useRef<NoteDetectorStatus>("idle");
@@ -71,7 +78,9 @@ export function useNoteGame() {
   const inputRef = useRef<OpenedAudioInput | null>(null);
   const captureRef = useRef<AudioCaptureWorklet | null>(null);
   const detectorRef = useRef<BasicPitchDetector | null>(null);
+  const nnlsRef = useRef<NnlsEvidenceLedger | null>(null);
   const fallbackRef = useRef<MonoPitchFallbackDetector | null>(null);
+  const readNotesRef = useRef<() => SoundingNote[]>(() => []);
   const pollRef = useRef<number | null>(null);
   const noteOnTrackerRef = useRef(new NoteOnTracker());
   const lastResultRef = useRef<NoteGameSessionResult | null>(null);
@@ -101,8 +110,11 @@ export function useNoteGame() {
     extraPcmRepliesRef.current += fallbackRef.current?.pcmReplies ?? 0;
     fallbackRef.current?.stop();
     fallbackRef.current = null;
+    nnlsRef.current?.dispose();
+    nnlsRef.current = null;
     detectorRef.current?.dispose();
     detectorRef.current = null;
+    readNotesRef.current = () => [];
     captureRef.current?.disconnect();
     captureRef.current = null;
     const input = inputRef.current;
@@ -115,13 +127,26 @@ export function useNoteGame() {
   const startPolling = useCallback(() => {
     if (pollRef.current != null) return;
 
-    pollRef.current = window.setInterval(() => {
-      const engine = engineRef.current;
-      const detector = detectorRef.current;
-      if (!engine || !detector?.started || activeSourceRef.current !== "basic-pitch") return;
-
+    const publishActive = (
+      engine: NoteGameEngine,
+      active: Array<{
+        pitchMidi: number;
+        mergedStartMs: number;
+        confidenceEma: number;
+        position?: { string: number; fret: number };
+      }>,
+    ) => {
+      readNotesRef.current = () =>
+        active.map((note) => {
+          const sounding: SoundingNote = {
+            id: `${note.pitchMidi}:${note.mergedStartMs}`,
+            pitchMidi: note.pitchMidi,
+            score: note.confidenceEma,
+          };
+          if (note.position) sounding.position = note.position;
+          return sounding;
+        });
       const nowMs = Date.now();
-      const active = detector.snapshotActiveNotes();
       const events = noteOnTrackerRef.current.poll(active, nowMs);
       for (const ev of events) {
         if (suppressMidiRef.current != null && ev.pitchMidi === suppressMidiRef.current) {
@@ -129,6 +154,30 @@ export function useNoteGame() {
           continue;
         }
         engine.handleDetectedNote(ev);
+      }
+    };
+
+    pollRef.current = window.setInterval(() => {
+      const engine = engineRef.current;
+      const source = activeSourceRef.current;
+      if (source === "yin") {
+        const held = fallbackRef.current?.heldMidi;
+        const score = fallbackRef.current?.heldScore ?? 0;
+        readNotesRef.current = () =>
+          held == null ? [] : [{ id: `yin-${held}`, pitchMidi: held, score }];
+        return;
+      }
+      if (!engine) return;
+      if (source === "basic-pitch") {
+        const detector = detectorRef.current;
+        if (!detector?.started) return;
+        publishActive(engine, detector.snapshotActiveNotes());
+        return;
+      }
+      if (source === "nnls") {
+        const ledger = nnlsRef.current;
+        if (!ledger) return;
+        publishActive(engine, ledger.snapshotActiveNotes());
       }
     }, POLL_MS);
   }, []);
@@ -148,6 +197,7 @@ export function useNoteGame() {
           fallbackRef.current?.stop();
           if (!pausedRef.current) detector.start();
           setDetectorStatus("basic-pitch");
+          setScoreCaption(SCORE_CAPTION["basic-pitch"]);
           setDetectorReady(true);
         })
         .catch((err: unknown) => {
@@ -155,6 +205,7 @@ export function useNoteGame() {
           console.error("[NoteGame] Basic Pitch init failed:", err);
           if (fallbackRef.current && activeSourceRef.current === "yin") {
             setDetectorStatus("yin-fallback");
+            setScoreCaption(SCORE_CAPTION.yin);
             return;
           }
           setDetectorStatus("error");
@@ -164,6 +215,19 @@ export function useNoteGame() {
   );
 
   const initDetector = useCallback(async () => {
+    const routingNow = readDetectorRouting();
+    if (inputRef.current && captureRef.current && activeSourceRef.current === "nnls" && nnlsRef.current) {
+      return true;
+    }
+    if (
+      inputRef.current &&
+      captureRef.current &&
+      activeSourceRef.current === "yin" &&
+      routingNow.noteSelection === "yin" &&
+      fallbackRef.current
+    ) {
+      return true;
+    }
     if (
       inputRef.current &&
       captureRef.current &&
@@ -174,7 +238,21 @@ export function useNoteGame() {
       return true;
     }
 
-    if (inputRef.current && captureRef.current && detectorRef.current) {
+    if (
+      inputRef.current &&
+      captureRef.current &&
+      routingNow.noteSelection === "nnls" &&
+      nnlsRef.current
+    ) {
+      return true;
+    }
+    if (
+      inputRef.current &&
+      captureRef.current &&
+      detectorRef.current &&
+      routingNow.noteSelection === "basic-pitch" &&
+      activeSourceRef.current !== "nnls"
+    ) {
       beginBasicPitch(detectorRef.current);
       return true;
     }
@@ -230,6 +308,56 @@ export function useNoteGame() {
       suppressMidiRef.current = null;
       setDetectorReady(true);
       startPolling();
+
+      const routing = readDetectorRouting();
+      if (routing.noteSelection === "yin") {
+        setDetectorNotice(null);
+        setScoreCaption(SCORE_CAPTION.yin);
+        setDetectorStatus("yin");
+        return true;
+      }
+      if (routing.noteSelection === "nnls") {
+        setDetectorStatus("loading");
+        setScoreCaption(SCORE_CAPTION.yin);
+        const ledger = new NnlsEvidenceLedger({
+          ctx: input.ctx,
+          stream: input.stream,
+          repo: createProfileRepository(),
+        });
+        nnlsRef.current = ledger;
+        void ledger.start(resolveNnlsProfileId(routing)).then((ready) => {
+          if (audioGenRef.current !== gen) {
+            ledger.dispose();
+            return;
+          }
+          if (!ready.ok) {
+            ledger.dispose();
+            if (nnlsRef.current === ledger) nnlsRef.current = null;
+            setDetectorNotice(`${ready.reason} Using Basic Pitch instead.`);
+            setScoreCaption(SCORE_CAPTION["basic-pitch"]);
+            beginBasicPitch(detector);
+            return;
+          }
+          if (pausedRef.current) ledger.stop();
+          activeSourceRef.current = "nnls";
+          fallbackRef.current?.stop();
+          setDetectorNotice(null);
+          setDetectorStatus("nnls");
+          setScoreCaption(SCORE_CAPTION.nnls);
+        }).catch((err: unknown) => {
+          if (audioGenRef.current !== gen) return;
+          ledger.dispose();
+          if (nnlsRef.current === ledger) nnlsRef.current = null;
+          const message = err instanceof Error ? err.message : "NNLS did not start.";
+          setDetectorNotice(`${message} Using Basic Pitch instead.`);
+          setScoreCaption(SCORE_CAPTION["basic-pitch"]);
+          beginBasicPitch(detector);
+        });
+        return true;
+      }
+
+      setDetectorNotice(null);
+      setScoreCaption(SCORE_CAPTION["basic-pitch"]);
       beginBasicPitch(detector);
       return true;
     } catch (err) {
@@ -268,6 +396,7 @@ export function useNoteGame() {
     engineRef.current?.pauseDetector();
     fallbackRef.current?.stop();
     if (detectorRef.current?.started) detectorRef.current.stop();
+    nnlsRef.current?.stop();
   }, []);
 
   const resumeDetector = useCallback(async () => {
@@ -276,6 +405,9 @@ export function useNoteGame() {
       await initDetector();
     } else if (activeSourceRef.current === "basic-pitch") {
       if (detectorRef.current && !detectorRef.current.started) detectorRef.current.start();
+      startPolling();
+    } else if (activeSourceRef.current === "nnls") {
+      nnlsRef.current?.startLive();
       startPolling();
     } else if (fallbackRef.current) {
       fallbackRef.current.start();
@@ -378,6 +510,9 @@ export function useNoteGame() {
     micError,
     detectorReady,
     detectorStatus,
+    detectorNotice,
+    scoreCaption,
+    readNotesRef,
     diagnostics,
     lastResult: lastResultRef.current,
     startSession,

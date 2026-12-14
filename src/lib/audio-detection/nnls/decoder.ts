@@ -4,6 +4,7 @@ import type { DecoderConfig } from "@/lib/audio-detection/shared/config";
 import type { GuitarProfile, PositionState, StringNumber } from "@/lib/audio-detection/shared/types";
 import { midiAt, parsePositionKey } from "@/lib/audio-detection/shared/tuning";
 import type { NnlsSolver, SolveResult } from "./solver-types";
+import { applySustainTieBreak } from "./sustain-tiebreak";
 
 /** Same-pitch alternatives as position indices. The spec's `CellKey[][]` is indexed as `a_q`. */
 export interface DecoderContext {
@@ -18,6 +19,11 @@ export interface DecodeInput {
   solve: SolveResult;
   solver: NnlsSolver;
   sessionSevere: boolean;
+  /**
+   * True when the latest onset is older than the sustain window.
+   * Lets an already ambiguous string prefer its sustain column. Off by default.
+   */
+  lowFlux?: boolean;
 }
 
 export interface SelectedPosition {
@@ -34,6 +40,8 @@ export interface SelectedPosition {
   state: "candidate" | "ambiguous";
   alternatives: number[];
   reason?: string;
+  /** `h_sustain / (h_attack + h_sustain)` for this position. */
+  sustainShare?: number;
 }
 
 export interface PositionSnapshot {
@@ -47,6 +55,7 @@ export interface PositionSnapshot {
   score: number;
   state: PositionState;
   reason?: string;
+  sustainShare?: number;
 }
 
 export interface DecodeResult {
@@ -74,6 +83,8 @@ type Selection = {
   reason?: string;
   score: number;
   alive: boolean;
+  /** Position whose relative activation still defines the spectral score. */
+  scoreAnchor?: number;
 };
 
 function clamp01(value: number): number {
@@ -105,6 +116,7 @@ export function createDecoder(ctx: DecoderContext): {
   });
 
   const activation = new Float64Array(P);
+  const sustainShareOf = new Float64Array(P);
   const rel = new Float64Array(P);
   const marginOf = new Float64Array(P);
   const scoreOf = new Float64Array(P);
@@ -127,6 +139,7 @@ export function createDecoder(ctx: DecoderContext): {
       margin: marginOf[p] ?? 0,
       score: scoreOf[p] ?? 0,
       state: state[p] ?? "rejected",
+      sustainShare: sustainShareOf[p] ?? 0,
     };
     const why = reason[p];
     if (why) snap.reason = why;
@@ -157,6 +170,7 @@ export function createDecoder(ctx: DecoderContext): {
     rel.fill(0);
     marginOf.fill(0);
     scoreOf.fill(0);
+    sustainShareOf.fill(0);
     wasCandidate.fill(0);
     for (let p = 0; p < P; p++) {
       state[p] = "rejected";
@@ -186,11 +200,12 @@ export function createDecoder(ctx: DecoderContext): {
     for (let p = 0; p < P; p++) {
       const attack = columns[p * 2] ?? -1;
       const sustain = columns[p * 2 + 1] ?? -1;
-      let sum = 0;
-      if (attack >= 0) sum += h[attack] ?? 0;
-      if (sustain >= 0) sum += h[sustain] ?? 0;
+      const attackH = attack >= 0 ? Math.max(0, h[attack] ?? 0) : 0;
+      const sustainH = sustain >= 0 ? Math.max(0, h[sustain] ?? 0) : 0;
+      let sum = attackH + sustainH;
       if (!Number.isFinite(sum) || sum < 0) sum = 0;
       activation[p] = sum;
+      sustainShareOf[p] = sum > 0 ? sustainH / sum : 0;
       rel[p] = normB > 0 ? sum / normB : 0;
       positionActivations[p] = sum;
       marginOf[p] = 0;
@@ -282,6 +297,8 @@ export function createDecoder(ctx: DecoderContext): {
         sel.reason = "swapped-by-refit";
       }
     }
+
+    applySustainTieBreak(chosen, input.lowFlux === true, wasCandidate, sustainShareOf);
 
     const dropped = new Set<number>();
     let limitHit = false;
@@ -392,7 +409,8 @@ export function createDecoder(ctx: DecoderContext): {
         const boosted = Math.min(1, (Math.abs(sel.refitDelta) / cfg.ambiguityDelta) * cfg.stringMargin);
         margin = Math.max(margin, boosted);
       }
-      const relTerm = cfg.relRef > 0 ? clamp01(rel[sel.p] / cfg.relRef) : 0;
+      const scoredAt = sel.scoreAnchor ?? sel.p;
+      const relTerm = cfg.relRef > 0 ? clamp01(rel[scoredAt] / cfg.relRef) : 0;
       const marginTerm = cfg.marginRef > 0 ? clamp01(margin / cfg.marginRef) : 0;
       return relTerm * marginTerm * fitPenalty;
     }
@@ -454,6 +472,7 @@ export function createDecoder(ctx: DecoderContext): {
         score: sel.score,
         state: sel.state,
         alternatives: sel.alternatives.slice(),
+        sustainShare: sustainShareOf[sel.p] ?? 0,
       };
       if (sel.reason) item.reason = sel.reason;
       return item;
@@ -502,6 +521,7 @@ export function createDecoder(ctx: DecoderContext): {
         score: scoreOf[p],
         margin: marginOf[p],
         state: state[p],
+        sustainShare: sustainShareOf[p] ?? 0,
       };
       if (reason[p]) row.reason = reason[p];
       if (refitOf.has(p)) row.refitDelta = refitOf.get(p) ?? null;

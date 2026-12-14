@@ -5,6 +5,9 @@ import type { AudioDiagnosticsSnapshot } from "@/components/audio/AudioDiagnosti
 import { AudioDiagnostics } from "@/components/audio/AudioDiagnostics";
 import { getDifficulty, getRegion } from "@/lib/exercises/note-selection/config";
 import { modeLabel } from "@/lib/exercises/note-selection/challenge-generator";
+import type { MutableRefObject } from "react";
+import { LiveDetectionStrip } from "@/components/detection/DetectionReadout";
+import type { SoundingNote } from "@/lib/detection/sounding";
 import type { NoteDetectorStatus } from "@/lib/exercises/note-selection/use-note-game";
 import type { NoteGameState } from "@/lib/exercises/note-selection/types";
 import { ChallengeDisplay } from "./ChallengeDisplay";
@@ -24,6 +27,9 @@ export type NoteGamePlayProps = {
   state: NoteGameState;
   onStop: () => void;
   detectorStatus: NoteDetectorStatus;
+  detectorNotice?: string | null;
+  scoreCaption: string;
+  readNotesRef: MutableRefObject<() => SoundingNote[]>;
   onRetryDetector: () => void;
   showDiagnostics?: boolean;
   diagnostics?: AudioDiagnosticsSnapshot;
@@ -51,6 +57,20 @@ function DetectorStatusPill({
       </span>
     );
   }
+  if (status === "nnls") {
+    return (
+      <span className="rounded-full border border-emerald-800 bg-emerald-950/40 px-2 py-0.5 text-xs text-emerald-200">
+        Detector: NNLS
+      </span>
+    );
+  }
+  if (status === "yin") {
+    return (
+      <span className="rounded-full border border-sky-800 bg-sky-950/40 px-2 py-0.5 text-xs text-sky-200">
+        Detector: YIN
+      </span>
+    );
+  }
   if (status === "yin-fallback") {
     return (
       <span className="rounded-full border border-amber-800 bg-amber-950/40 px-2 py-0.5 text-xs text-amber-200">
@@ -72,6 +92,9 @@ export function NoteGamePlay({
   state,
   onStop,
   detectorStatus,
+  detectorNotice,
+  scoreCaption,
+  readNotesRef,
   onRetryDetector,
   showDiagnostics = false,
   diagnostics,
@@ -110,6 +133,8 @@ export function NoteGamePlay({
           feedback={state.feedback}
         />
       )}
+
+      <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
 
       <FretboardCanvas
         fretboardLength={config.fretboardLength}

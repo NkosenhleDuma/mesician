@@ -30,6 +30,8 @@ export type CompactPosition = {
   margin: number;
   state: PositionState;
   reason?: string;
+  /** `h_sustain / (h_attack + h_sustain)`. Omitted on older summaries. */
+  sustainShare?: number;
   /** Set when this position was part of a decoder refit. */
   refitDelta?: number | null;
 };

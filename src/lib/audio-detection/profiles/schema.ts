@@ -51,6 +51,10 @@ export interface PluckRecord {
   attackCount: number;
   sustainFrames: Float32Array;
   sustainCount: number;
+  /** Length F. Mean of the sustain frames. Absent on profiles captured before this gauge. */
+  sustainSpectrum?: Float32Array;
+  /** RMS per hop from the onset through the end of usable sustain. Not a waveform. */
+  sustainEnvelope?: Float32Array;
   audioId?: string;
   needsRecapture?: boolean;
   createdAt: string;
@@ -261,6 +265,8 @@ export const ProfileFileSchema = z.object({
         attackCount: z.number().int().nonnegative(),
         sustainFrames_b64: z.string(),
         sustainCount: z.number().int().nonnegative(),
+        sustainSpectrum_b64: z.string().optional(),
+        sustainEnvelope_b64: z.string().optional(),
         audioId: z.string().optional(),
         needsRecapture: z.boolean().optional(),
         createdAt: z.string(),

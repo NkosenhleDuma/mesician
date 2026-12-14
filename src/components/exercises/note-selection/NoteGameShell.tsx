@@ -27,8 +27,18 @@ async function fetchHistory(): Promise<HistorySession[]> {
 }
 
 export function NoteGameShell() {
-  const { state, micError, detectorStatus, diagnostics, startSession, stopSession, initDetector } =
-    useNoteGame();
+  const {
+    state,
+    micError,
+    detectorStatus,
+    detectorNotice,
+    scoreCaption,
+    readNotesRef,
+    diagnostics,
+    startSession,
+    stopSession,
+    initDetector,
+  } = useNoteGame();
   const [screen, setScreen] = useState<Screen>("setup");
   const [lastResult, setLastResult] = useState<NoteGameSessionResult | null>(null);
   const [history, setHistory] = useState<HistorySession[]>([]);
@@ -97,6 +107,9 @@ export function NoteGameShell() {
         state={state}
         onStop={handleStop}
         detectorStatus={detectorStatus}
+        detectorNotice={detectorNotice}
+        scoreCaption={scoreCaption}
+        readNotesRef={readNotesRef}
         onRetryDetector={() => void initDetector()}
         showDiagnostics={showDiagnostics}
         diagnostics={diagnostics}

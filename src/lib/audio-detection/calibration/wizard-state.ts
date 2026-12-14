@@ -21,7 +21,14 @@ export interface WizardState {
   coverage: Map<CellKey, CellCoverage>;
   current?: Slot;
   phase: LoopPhase;
-  last?: { pluckId?: string; slot: Slot; verdict: PluckVerdict; reasons: string[] };
+  last?: {
+    pluckId?: string;
+    slot: Slot;
+    verdict: PluckVerdict;
+    reasons: string[];
+    /** Present after a pluck, including rejects. Explains the sustain gauge. */
+    gauge?: { sustainMs: number; sustainRms: number; envelope: number[] };
+  };
   /** Consecutive rejects on the current slot. Never skips by itself. */
   rejectStreak: number;
   startedAtMs?: number;
@@ -34,7 +41,14 @@ export type WizardEvent =
   | { type: "HYDRATE"; profileId: string; order: CellKey[]; coverage: Map<CellKey, CellCoverage>; hasNoise: boolean }
   | { type: "INPUT_CHECK_DONE" }
   | { type: "ARMED" }
-  | { type: "PLUCK_RESULT"; verdict: PluckVerdict; reasons: string[]; pluckId?: string; coverage: Map<CellKey, CellCoverage> }
+  | {
+      type: "PLUCK_RESULT";
+      verdict: PluckVerdict;
+      reasons: string[];
+      pluckId?: string;
+      coverage: Map<CellKey, CellCoverage>;
+      gauge?: { sustainMs: number; sustainRms: number; envelope: number[] };
+    }
   | { type: "FEEDBACK_DONE" }
   | { type: "ACCEPT_FLAGGED"; coverage: Map<CellKey, CellCoverage> }
   | { type: "RETAKE_LAST"; coverage: Map<CellKey, CellCoverage> }
@@ -188,6 +202,7 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
         slot: state.current,
         verdict: event.verdict,
         reasons: event.reasons,
+        ...(event.gauge ? { gauge: event.gauge } : {}),
       };
       if (event.verdict === "accept") {
         return { ...state, coverage: event.coverage, last, phase: "feedback", rejectStreak: 0 };

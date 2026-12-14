@@ -53,6 +53,8 @@ export class MonoPitchFallbackDetector {
   pcmReplies = 0;
   /** MIDI of the note currently held, or null when armed for a new onset. */
   heldMidi: number | null = null;
+  /** YIN confidence of `heldMidi`. Zero when nothing is held. */
+  heldScore = 0;
 
   constructor(
     private readonly capture: AudioCaptureWorklet,
@@ -100,16 +102,17 @@ export class MonoPitchFallbackDetector {
     }
   }
 
-  private midiFrom(pcm: Float32Array, sampleRate: number, rms: number): number | null {
+  private midiFrom(pcm: Float32Array, sampleRate: number, rms: number): { midi: number; confidence: number } | null {
     if (rms < this.rmsGate) return null;
     const pitch = detectPitchHz(pcm, sampleRate);
     if (!pitch || pitch.confidence < this.minConfidence) return null;
     const midi = Math.round(hzToMidi(pitch.hz));
-    return Number.isFinite(midi) ? midi : null;
+    return Number.isFinite(midi) ? { midi, confidence: pitch.confidence } : null;
   }
 
-  private consume(midi: number | null, rms: number): void {
+  private consume(hit: { midi: number; confidence: number } | null, rms: number): void {
     if (!this.running) return;
+    const midi = hit?.midi ?? null;
 
     if (!this.armed) {
       if (rms > this.peakRms) this.peakRms = rms;
@@ -118,6 +121,7 @@ export class MonoPitchFallbackDetector {
       if (!dropped && !changed) return;
       this.armed = true;
       this.heldMidi = null;
+      this.heldScore = 0;
       this.peakRms = 0;
       this.candidateMidi = null;
       this.candidateCount = 0;
@@ -140,6 +144,7 @@ export class MonoPitchFallbackDetector {
     this.onNote({ pitchMidi: midi, timeMs: Date.now(), velocity: 100 });
     this.armed = false;
     this.heldMidi = midi;
+    this.heldScore = hit?.confidence ?? 0;
     this.peakRms = rms;
     this.candidateMidi = null;
     this.candidateCount = 0;

@@ -1,14 +1,38 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { CompactPosition, DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
+import { medianEnvelopesByPosition } from "@/lib/audio-detection/nnls/sustain-display";
 import { noteName } from "@/lib/audio-detection/shared/tuning";
+import type { DetectorNote } from "@/lib/audio-detection/shared/types";
+import { SCORE_CAPTION } from "@/lib/detection/display-score";
+import {
+  displayScoreForNote,
+  formatChordEvent,
+  noteNamesById,
+  openDetectorNotes,
+  toSoundingNote,
+} from "@/lib/detection/sounding";
+import { useDisplayScore } from "@/components/detection/useDisplayScore";
+import { DetectionReadout } from "@/components/detection/DetectionReadout";
 import { fmt } from "./colors";
 import { usePlayground } from "./context";
 import { Panel } from "./Panel";
 import { useThrottledFrame } from "./useThrottledFrame";
 
+function recentRms(frames: readonly FrameSummary[], selectedFrame: number | undefined, live: boolean): number[] {
+  let end = frames.length;
+  if (!live && selectedFrame !== undefined) {
+    const index = frames.findIndex((frame) => frame.frameIndex === selectedFrame);
+    if (index >= 0) end = index + 1;
+  }
+  return frames.slice(Math.max(0, end - 24), end).map((frame) => frame.rms);
+}
+
 export function DetectionsPanel() {
   const api = usePlayground();
+  const [threshold] = useDisplayScore();
+  const [envelopes, setEnvelopes] = useState<Map<string, Float32Array>>(() => new Map());
   const [tick, setTick] = useState(0);
   useThrottledFrame(12, () => {
     const run = api.state.runState;
@@ -16,13 +40,47 @@ export function DetectionsPanel() {
     setTick((value) => value + 1);
   }, [api.state.mode, api.state.runState]);
   void tick;
+
+  const profileId = api.profile?.id;
+  useEffect(() => {
+    if (!profileId) {
+      setEnvelopes(new Map());
+      return;
+    }
+    let cancelled = false;
+    void api.repo.listPlucks(profileId).then((plucks) => {
+      if (!cancelled) setEnvelopes(medianEnvelopesByPosition(plucks));
+    }).catch(() => {
+      if (!cancelled) setEnvelopes(new Map());
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api.repo, profileId]);
+
   const summary = api.displayedSummary();
   const events = api.state.mode === "trace" ? (api.trace?.events ?? []) : api.events.list();
+  const frames = api.state.mode === "trace" ? (api.trace?.summaries ?? []) : api.ring.frames();
+  const rms = recentRms(frames, api.state.selectedFrame, api.state.mode !== "trace");
+  const nowMs = summary?.timeMs ?? 0;
+  const named = noteNamesById(events);
+  const open = openDetectorNotes(events);
+  const sounding = open.map((note) =>
+    toSoundingNote({
+      ...note,
+      score: displayScoreForNote(note, nowMs, rms, envelopes),
+    }),
+  );
+  const visiblePositions = (summary?.positions ?? []).filter(
+    (position) => positionDisplayScore(position, open, nowMs, rms, envelopes) >= threshold,
+  );
+  const visiblePitches = (summary?.pitches ?? []).filter((pitch) => pitch.pitchScore >= threshold);
   const recent = events.slice(-40).reverse();
 
   return (
     <Panel title="Detections">
-      <div className="max-h-64 overflow-auto">
+      <DetectionReadout notes={sounding} caption={SCORE_CAPTION.nnls} />
+      <div className="mt-3 max-h-64 overflow-auto">
         <table className="w-full text-left text-xs text-zinc-300">
           <thead className="text-zinc-500">
             <tr>
@@ -30,7 +88,7 @@ export function DetectionsPanel() {
             </tr>
           </thead>
           <tbody>
-            {summary?.positions.map((position) => (
+            {visiblePositions.map((position) => (
               <tr
                 key={position.key}
                 className={api.state.selectedCell === position.key ? "bg-zinc-800" : ""}
@@ -46,29 +104,56 @@ export function DetectionsPanel() {
             ))}
           </tbody>
         </table>
-        {summary && summary.positions.length === 0 ? <p className="text-xs text-zinc-500">No positions above the inspection threshold.</p> : null}
+        {summary && visiblePositions.length === 0 ? <p className="text-xs text-zinc-500">No positions at this confidence.</p> : null}
       </div>
       <h3 className="mt-3 text-xs font-medium text-zinc-400">Pitch hypotheses</h3>
       <ul className="max-h-24 overflow-auto text-xs text-zinc-300">
-        {summary?.pitches.map((pitch) => (
+        {visiblePitches.map((pitch) => (
           <li key={`${pitch.midi}-${pitch.pitchScore}`}>
             {noteName(pitch.midi)} {fmt(pitch.pitchScore, 2)} · {pitch.positions.join(", ") || "unresolved"}
             {pitch.resolved ? ` → ${pitch.resolved}` : ""}
           </li>
         ))}
-        {summary && summary.pitches.length === 0 ? <li className="text-zinc-500">None</li> : null}
+        {summary && visiblePitches.length === 0 ? <li className="text-zinc-500">None</li> : null}
       </ul>
       <h3 className="mt-3 text-xs font-medium text-zinc-400">Events</h3>
       <ul className="max-h-40 overflow-auto text-xs text-zinc-300">
         {recent.map((event, index) => (
-          <li key={`${index}-${event.type}`}>
+          <li key={`${index}-${eventLabel(event, named)}`}>
             {event.type === "chord"
-              ? `chord ${event.chord.startMs.toFixed(0)} ms · ${event.chord.noteIds.length} notes`
+              ? formatChordEvent(event.chord, named)
               : `${event.type} ${noteName(event.note.pitchMidi)} ${event.note.startMs.toFixed(0)} ms · ${event.note.position ? `${event.note.position.string}:${event.note.position.fret}` : "no position"} · ${event.note.positionStatus}`}
           </li>
         ))}
         {recent.length === 0 ? <li className="text-zinc-500">No events yet.</li> : null}
       </ul>
     </Panel>
+  );
+}
+
+function eventLabel(event: DetectorEvent, notes: ReadonlyMap<string, DetectorNote>): string {
+  if (event.type === "chord") return formatChordEvent(event.chord, notes);
+  return `${event.type}:${event.note.id}`;
+}
+
+function positionDisplayScore(
+  position: CompactPosition,
+  open: readonly DetectorNote[],
+  nowMs: number,
+  rms: number[],
+  envelopes: ReadonlyMap<string, Float32Array>,
+): number {
+  const note = open.find((item) => item.position && `${item.position.string}:${item.position.fret}` === position.key);
+  if (!note) return position.score;
+  return displayScoreForNote(
+    {
+      matchScore: position.score,
+      startMs: note.startMs,
+      sustainShare: position.sustainShare ?? note.sustainShare,
+      position: note.position,
+    },
+    nowMs,
+    rms,
+    envelopes,
   );
 }

@@ -513,6 +513,8 @@ function copyPluck(pluck: PluckRecord, patch: Partial<PluckRecord>): PluckRecord
     quality: { ...pluck.quality },
     attackFrames: new Float32Array(pluck.attackFrames),
     sustainFrames: new Float32Array(pluck.sustainFrames),
+    ...(pluck.sustainSpectrum ? { sustainSpectrum: new Float32Array(pluck.sustainSpectrum) } : {}),
+    ...(pluck.sustainEnvelope ? { sustainEnvelope: new Float32Array(pluck.sustainEnvelope) } : {}),
   };
 }
 

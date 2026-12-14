@@ -63,6 +63,28 @@ export function extractPluckFrames(
   };
 }
 
+/** RMS of each hop from the onset through the end of usable sustain. Not a waveform. */
+export function rmsEnvelope(pcm: Float32Array, onsetIndex: number, sustainEndIndex: number, hop: number): Float32Array {
+  const from = Math.max(0, Math.floor(onsetIndex));
+  const to = Math.min(pcm.length, Math.max(from, Math.floor(sustainEndIndex)));
+  if (!(hop > 0) || to <= from) return new Float32Array(0);
+  const count = Math.ceil((to - from) / hop);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const start = from + i * hop;
+    const end = Math.min(to, start + hop);
+    let sum = 0;
+    let n = 0;
+    for (let sample = start; sample < end; sample++) {
+      const value = pcm[sample] ?? 0;
+      sum += value * value;
+      n += 1;
+    }
+    out[i] = n > 0 ? Math.sqrt(sum / n) : 0;
+  }
+  return out;
+}
+
 function writeFrame(
   pcm: Float32Array,
   end: number,

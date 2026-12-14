@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FeatureExtractor } from "@/lib/audio-detection/dsp/features";
 import { FeatureFrontend } from "@/lib/audio-detection/dsp/frontend";
 import { DEFAULT_CALIBRATION_CONFIG, DEFAULT_FEATURE_CONFIG, type CalibrationConfig } from "@/lib/audio-detection/shared/config";
-import { extractPluckFrames } from "./frames";
+import { extractPluckFrames, rmsEnvelope } from "./frames";
 
 const SR = DEFAULT_FEATURE_CONFIG.analysisRate;
 
@@ -65,5 +65,17 @@ describe("extractPluckFrames", () => {
     for (let index = 0; index < extracted.sustainCount; index++) {
       compare(sustainStart + feature.hop * index, extracted.sustain, index * frontend.F);
     }
+  });
+});
+
+describe("rmsEnvelope", () => {
+  it("records one RMS value per hop and stops at the sustain end", () => {
+    const hop = 4;
+    const pcm = new Float32Array(12);
+    pcm.fill(0.5);
+    const envelope = rmsEnvelope(pcm, 0, 8, hop);
+    expect(envelope.length).toBe(2);
+    expect(envelope[0]).toBeCloseTo(0.5, 5);
+    expect(rmsEnvelope(pcm, 4, 4, hop).length).toBe(0);
   });
 });

@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { extractPluckFrames } from "@/lib/audio-detection/calibration/frames";
+import { extractPluckFrames, rmsEnvelope } from "@/lib/audio-detection/calibration/frames";
 import { int16ToFloat } from "@/lib/audio-detection/calibration/pcm";
 import { buildDictionary } from "@/lib/audio-detection/calibration/template-builder";
 import { FeatureExtractor } from "@/lib/audio-detection/dsp/features";
@@ -26,8 +26,9 @@ const client: RebuildClient = {
     const fingerprint = await featureFingerprint(feature);
     const extractor = new FeatureExtractor({ ...feature, noiseSubtract: false });
     return items.map((item) => {
+      const pcm = int16ToFloat(item.pcm);
       const frames = extractPluckFrames(
-        int16ToFloat(item.pcm),
+        pcm,
         item.onsetIndex,
         item.sustainEndIndex,
         feature,
@@ -40,6 +41,8 @@ const client: RebuildClient = {
         attackCount: frames.attackCount,
         sustain: frames.sustain,
         sustainCount: frames.sustainCount,
+        sustainSpectrum: frames.sustainMean,
+        sustainEnvelope: rmsEnvelope(pcm, item.onsetIndex, item.sustainEndIndex, feature.hop),
         featureFingerprint: fingerprint,
       };
     });

@@ -21,6 +21,7 @@ type Feed = {
   position?: Position;
   alternatives?: PositionEvidence[];
   resolveTo?: Position;
+  sustainShare?: number;
 };
 
 type Entity = {
@@ -37,6 +38,7 @@ type Entity = {
   startMs: number;
   activation: number;
   matchScore: number;
+  sustainShare?: number;
   noteId: string;
   localMin: number;
   /** Pre-onset activation, kept until the new pluck has entered the analysis window. */
@@ -148,19 +150,22 @@ export class NoteTracker {
       const pos = decode.positionAt(sel.p);
       const position: Position = { string: pos.string, fret: pos.fret, pitchMidi: pos.midi };
       const key = positionKey(position);
+      const sustainShare = pos.sustainShare;
+      const tagged = (feed: Omit<Feed, "sustainShare">): Feed =>
+        sustainShare === undefined ? feed : { ...feed, sustainShare };
       const pitchKey = `m:${pos.midi}`;
       const pitchScore = decode.pitches.find((pitch) => pitch.midi === pos.midi)?.pitchScore ?? sel.score;
       const existing = this.entities.get(key);
       const held = existing !== undefined && existing.phase !== "candidate";
 
       if (held && decode.gated) {
-        put(key, {
+        put(key, tagged({
           score: pitchScore,
           activation: pos.activation,
           midi: pos.midi,
           verified: true,
           position: existing?.position ?? position,
-        });
+        }));
         continue;
       }
 
@@ -168,39 +173,39 @@ export class NoteTracker {
         const verified = this.verifiedSelections(decode, pos.midi);
         const pitchEntity = this.entities.get(pitchKey);
         if (!held && pitchEntity && pitchEntity.phase === "confirmed" && verified.length === 1 && verified[0].p === sel.p) {
-          put(pitchKey, {
+          put(pitchKey, tagged({
             score: sel.score,
             activation: pos.activation,
             midi: pos.midi,
             verified: false,
             alternatives: pitchEntity.alternatives,
             resolveTo: position,
-          });
+          }));
         } else {
-          put(key, {
+          put(key, tagged({
             score: sel.score,
             activation: pos.activation,
             midi: pos.midi,
             verified: true,
             position,
-          });
+          }));
         }
       } else if (!decode.gated && sel.state === "ambiguous" && held) {
-        put(key, {
+        put(key, tagged({
           score: sel.score,
           activation: pos.activation,
           midi: pos.midi,
           verified: true,
           position: existing?.position ?? position,
-        });
+        }));
       } else {
-        put(pitchKey, {
+        put(pitchKey, tagged({
           score: pitchScore,
           activation: pos.activation,
           midi: pos.midi,
           verified: false,
           alternatives: this.pitchAlternatives(decode, sel),
-        });
+        }));
       }
     }
     for (const [key, feed] of [...feeds]) {
@@ -265,6 +270,7 @@ export class NoteTracker {
       startMs: timeMs,
       activation: feed.activation,
       matchScore: feed.score,
+      sustainShare: feed.sustainShare,
       noteId: "",
       localMin: feed.activation,
       gapPending: false,
@@ -381,6 +387,7 @@ export class NoteTracker {
     entity.activation = feed.activation;
     entity.localMin = feed.activation;
     entity.matchScore = feed.score;
+    if (feed.sustainShare !== undefined) entity.sustainShare = feed.sustainShare;
     entity.startMs = armed;
     entity.phase = "confirmed";
     entity.lowCount = 0;
@@ -424,6 +431,7 @@ export class NoteTracker {
     entity.midi = feed.midi;
     entity.activation = feed.activation;
     entity.matchScore = feed.score;
+    if (feed.sustainShare !== undefined) entity.sustainShare = feed.sustainShare;
     if (feed.verified) {
       entity.verified = true;
       if (feed.position) entity.position = { ...feed.position };
@@ -443,6 +451,7 @@ export class NoteTracker {
       scoreKind: "heuristic",
       emittedAtMs: this.now(),
     };
+    if (entity.sustainShare !== undefined) note.sustainShare = entity.sustainShare;
     if (endMs !== undefined) note.endMs = endMs;
     if (endReason) note.endReason = endReason;
     if (entity.verified && entity.position) note.position = { ...entity.position };

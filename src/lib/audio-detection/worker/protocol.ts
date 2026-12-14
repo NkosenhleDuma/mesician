@@ -257,6 +257,10 @@ export type WorkerOutbound =
       attackCount: number;
       sustain: Float32Array;
       sustainCount: number;
+      /** Length F. Mean sustain spectrum. */
+      sustainSpectrum: Float32Array;
+      /** RMS per hop from the onset through usable sustain. */
+      sustainEnvelope: Float32Array;
       featureFingerprint: string;
     }
   /** `extractFromAudio` finished. */
@@ -269,6 +273,8 @@ export type WorkerOutbound =
         attackCount: number;
         sustain: Float32Array;
         sustainCount: number;
+        sustainSpectrum: Float32Array;
+        sustainEnvelope: Float32Array;
         featureFingerprint: string;
       }>;
     }

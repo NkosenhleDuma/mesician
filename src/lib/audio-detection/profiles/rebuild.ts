@@ -21,6 +21,8 @@ export type RebuildClient = {
       attackCount: number;
       sustain: Float32Array;
       sustainCount: number;
+      sustainSpectrum: Float32Array;
+      sustainEnvelope: Float32Array;
       featureFingerprint: string;
     }>
   >;
@@ -114,6 +116,8 @@ export async function rebuildProfile(
         attackCount: next.attackCount,
         sustainFrames: next.sustain,
         sustainCount: next.sustainCount,
+        ...(next.sustainSpectrum.length > 0 ? { sustainSpectrum: next.sustainSpectrum } : {}),
+        ...(next.sustainEnvelope.length > 0 ? { sustainEnvelope: next.sustainEnvelope } : {}),
       };
       delete updated.needsRecapture;
       await repo.savePluck(updated);

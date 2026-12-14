@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getSession } from "@/lib/auth/session";
+import { isNnlsPlaygroundEnabled } from "@/lib/audio-detection/shared/flags";
 import { LogoutButton } from "./LogoutButton";
 
 export async function Nav() {
@@ -21,6 +22,14 @@ export async function Nav() {
               </Link>
               <Link href="/library" className="text-zinc-300 hover:text-white">
                 Library
+              </Link>
+              {isNnlsPlaygroundEnabled() ? (
+                <Link href="/dev/detector/nnls" className="text-zinc-300 hover:text-white">
+                  Detector
+                </Link>
+              ) : null}
+              <Link href="/settings" className="text-zinc-300 hover:text-white">
+                Settings
               </Link>
               <LogoutButton />
             </>

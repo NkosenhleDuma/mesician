@@ -10,6 +10,25 @@ export function formatElapsed(ms: number): string {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+function SustainSparkline({ envelope }: { envelope: number[] }) {
+  if (envelope.length < 2) return null;
+  const width = 160;
+  const height = 36;
+  const max = Math.max(...envelope, 1e-6);
+  const path = envelope
+    .map((value, index) => {
+      const x = (index / (envelope.length - 1)) * width;
+      const y = height - (value / max) * (height - 2) - 1;
+      return `${index === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="h-9 w-40 text-emerald-300" aria-hidden="true">
+      <path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
 export function CapturePrompt({
   slot,
   noteLabel,
@@ -24,7 +43,11 @@ export function CapturePrompt({
   noteLabel: string;
   hz: number | null;
   phase: LoopPhase;
-  last?: { verdict: "accept" | "flag" | "reject"; reasons: string[] };
+  last?: {
+    verdict: "accept" | "flag" | "reject";
+    reasons: string[];
+    gauge?: { sustainMs: number; sustainRms: number; envelope: number[] };
+  };
   slotsDone: number;
   slotsTotal: number;
   activeMs: number;
@@ -38,6 +61,14 @@ export function CapturePrompt({
   else if (last?.verdict === "flag" && (phase === "listening" || phase === "arming")) {
     status = `Flagged — ${reasonTexts(last.reasons)}. Pluck again, or accept it.`;
   } else if (phase === "feedback") status = "Checking";
+  const gauge =
+    last?.gauge &&
+    slot &&
+    last.slot.key === slot.key &&
+    last.slot.intensity === slot.intensity &&
+    (phase === "feedback" || last.verdict === "flag")
+      ? last.gauge
+      : null;
 
   return (
     <div className="space-y-2">
@@ -49,6 +80,14 @@ export function CapturePrompt({
         {hz !== null ? ` · ${hz.toFixed(1)} Hz` : ""}
       </p>
       <p className="min-h-11 text-base text-emerald-300">{status}</p>
+      {gauge ? (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-zinc-300">
+          <SustainSparkline envelope={gauge.envelope} />
+          <p>
+            Rings {(gauge.sustainMs / 1000).toFixed(2)} s · sustain RMS {gauge.sustainRms.toFixed(3)}
+          </p>
+        </div>
+      ) : null}
       <p className="text-sm text-zinc-400">
         {slotsDone} / {slotsTotal} · {formatElapsed(activeMs)}
       </p>

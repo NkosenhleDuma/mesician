@@ -16,6 +16,9 @@ import {
   TUNING_PRESETS,
   type TuningPreset,
 } from "@/lib/tuner/tuning-presets";
+import { DisplayScoreSlider } from "@/components/detection/DetectionReadout";
+import { useDisplayScore } from "@/components/detection/useDisplayScore";
+import { SCORE_CAPTION } from "@/lib/detection/display-score";
 import { TunerGauge } from "./TunerGauge";
 import { StringProgress } from "./StringProgress";
 import { TuningSelector } from "./TuningSelector";
@@ -53,6 +56,7 @@ function describeMicError(err: unknown): string {
 }
 
 export function TunerClient() {
+  const [displayScore, setDisplayScore] = useDisplayScore();
   const [tuning, setTuning] = useState<TuningPreset>(TUNING_PRESETS[0]!);
   const [state, setState] = useState<TunerState>("idle");
   const [micError, setMicError] = useState<string | null>(null);
@@ -147,7 +151,7 @@ export function TunerClient() {
 
       const result = detectPitchFromPcm(pcm, sampleRate, targetMidi);
 
-      if (result && result.confidence > 0.5) {
+      if (result && result.confidence > displayScore) {
         lastValidPitchTimeRef.current = performance.now();
         const smoothedCents = smootherRef.current.push(result.cents);
         setCents(smoothedCents);
@@ -164,7 +168,7 @@ export function TunerClient() {
     } catch {
       clearIfStale();
     }
-  }, [tuning, currentStringIndex, advanceToNextString]);
+  }, [tuning, currentStringIndex, advanceToNextString, displayScore]);
 
   useEffect(() => {
     if (state !== "tuning") return;
@@ -292,11 +296,16 @@ export function TunerClient() {
               completedStrings={completedStrings}
             />
 
-            <div className="w-full max-w-sm">
+            <div className="w-full max-w-sm space-y-4">
               <TunerGauge
                 cents={cents}
                 noteName={noteNameDisplay}
                 inTuneProgress={inTuneProgress}
+              />
+              <DisplayScoreSlider
+                value={displayScore}
+                onChange={setDisplayScore}
+                caption={SCORE_CAPTION.yin}
               />
             </div>
 

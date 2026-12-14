@@ -1,14 +1,18 @@
 import { Chord, Midi } from "tonal";
 
 /**
- * Short chord symbol from MIDI pitches (e.g. for highway display).
+ * Chord symbols from MIDI pitches.
  * When `capoFret` is set, subtracts it so the label matches the fingered shape.
+ * One pitch is not a chord. `Chord.detect` may return several readings; the first is the highway label.
  */
-export function chordLabelFromMidis(midis: number[], capoFret?: number | null): string | null {
-  if (midis.length < 2) return null;
+export function possibleChordsFromMidis(midis: number[], capoFret?: number | null): string[] {
+  if (midis.length < 2) return [];
   const cap = capoFret != null && capoFret > 0 ? capoFret : 0;
   const adjusted = cap > 0 ? midis.map((m) => m - cap) : midis;
   const names = [...new Set(adjusted.map((m) => Midi.midiToNoteName(m)))];
-  const detected = Chord.detect(names);
-  return detected[0] ?? null;
+  return Chord.detect(names);
+}
+
+export function chordLabelFromMidis(midis: number[], capoFret?: number | null): string | null {
+  return possibleChordsFromMidis(midis, capoFret)[0] ?? null;
 }

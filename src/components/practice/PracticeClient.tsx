@@ -67,7 +67,13 @@ import { MobilePlayShell } from "./MobilePlayShell";
 import { PracticeControls, type ScoreSnap, type WrongNoteFlash } from "./PracticeControls";
 import { PracticeIntro } from "./PracticeIntro";
 import type { DetectionMetricsSnapshot } from "@/lib/detection/pitch-detection-metrics";
+import { LiveDetectionStrip } from "@/components/detection/DetectionReadout";
 import { BasicPitchDetector } from "@/lib/detection/basic-pitch-detector";
+import { SCORE_CAPTION } from "@/lib/detection/display-score";
+import { readDetectorRouting, resolveNnlsProfileId } from "@/lib/detection/detector-routing";
+import { NnlsEvidenceLedger, type PitchEvidenceSource } from "@/lib/detection/nnls-evidence-ledger";
+import type { SoundingNote } from "@/lib/detection/sounding";
+import { createProfileRepository } from "@/lib/audio-detection/profiles/repository";
 import { loadPitchDetectionConfig } from "@/config/pitchDetection.config";
 import { useScreenWakeLock } from "@/lib/hooks/use-screen-wake-lock";
 
@@ -312,6 +318,24 @@ export function PracticeClient({
   const flushDebugKeepaliveRef = useRef<((reason: DebugReportFlushReason) => void) | null>(null);
   const stringProfileRef = useRef<StringProfile | null>(null);
   const basicPitchDetectorRef = useRef<BasicPitchDetector | null>(null);
+  const nnlsLedgerRef = useRef<NnlsEvidenceLedger | null>(null);
+  const evidenceRef = useRef<PitchEvidenceSource | null>(null);
+  const readNotesRef = useRef<() => SoundingNote[]>(() => []);
+  const [detectorNotice, setDetectorNotice] = useState<string | null>(null);
+  const [scoreCaption, setScoreCaption] = useState<string>(SCORE_CAPTION["basic-pitch"]);
+  readNotesRef.current = () => {
+    const source = evidenceRef.current;
+    if (!source) return [];
+    return source.snapshotActiveNotes().map((note) => {
+      const sounding: SoundingNote = {
+        id: `${note.pitchMidi}:${note.mergedStartMs}`,
+        pitchMidi: note.pitchMidi,
+        score: note.confidenceEma,
+      };
+      if (note.position) sounding.position = note.position;
+      return sounding;
+    });
+  };
   const pitchDiagRef = useRef<DetectionMetricsSnapshot | null>(null);
   const [tick, setTick] = useState(0);
   const [latencyMs, setLatencyMs] = useState(getStoredLatencyMs);
@@ -386,6 +410,9 @@ export function PracticeClient({
     return () => {
       basicPitchDetectorRef.current?.dispose();
       basicPitchDetectorRef.current = null;
+      nnlsLedgerRef.current?.dispose();
+      nnlsLedgerRef.current = null;
+      evidenceRef.current = null;
     };
   }, []);
 
@@ -1035,8 +1062,53 @@ export function PracticeClient({
     const disposeCapture = () => {
       basicPitchDetectorRef.current?.attachCapture(null);
       basicPitchDetectorRef.current?.stop();
+      nnlsLedgerRef.current?.dispose();
+      nnlsLedgerRef.current = null;
+      evidenceRef.current = null;
       capture?.disconnect();
       capture = null;
+    };
+
+    const startNnlsOrBasicPitch = async (ctx: AudioContext, stream: MediaStream | null) => {
+      const routing = readDetectorRouting();
+      if (routing.practice === "nnls" && stream) {
+        const ledger = new NnlsEvidenceLedger({
+          ctx,
+          stream,
+          repo: createProfileRepository(),
+        });
+        const ready = await ledger.start(resolveNnlsProfileId(routing));
+        if (cancelled) {
+          ledger.dispose();
+          return;
+        }
+        if (ready.ok) {
+          nnlsLedgerRef.current = ledger;
+          evidenceRef.current = ledger;
+          setDetectorNotice(null);
+          setScoreCaption(SCORE_CAPTION.nnls);
+          return;
+        }
+        ledger.dispose();
+        setDetectorNotice(`${ready.reason} Using Basic Pitch instead.`);
+      } else if (routing.practice === "nnls") {
+        setDetectorNotice("File playback uses Basic Pitch. NNLS listens to the microphone.");
+      } else {
+        setDetectorNotice(null);
+      }
+      setScoreCaption(SCORE_CAPTION["basic-pitch"]);
+      const det = basicPitchDetectorRef.current ?? new BasicPitchDetector(ctx);
+      basicPitchDetectorRef.current = det;
+      det.attachCapture(capture);
+      det.onMetrics = (snap) => {
+        pitchDiagRef.current = snap;
+      };
+      await det.init().catch(() => {
+        /* model load failure — fall back entirely to harmonic path */
+      });
+      if (cancelled) return;
+      det.start();
+      evidenceRef.current = det;
     };
 
     const onCapturePayload = (payload: OnsetPayload) => {
@@ -1095,8 +1167,7 @@ export function PracticeClient({
       const pdCfg = loadPitchDetectionConfig();
       const onsetCtxMs = payload.audioContextTime * 1000;
       const tEv0 = typeof performance !== "undefined" ? performance.now() : 0;
-      const evidence =
-        basicPitchDetectorRef.current?.midisEvidenceAt(onsetCtxMs) ?? new Set<number>();
+      const evidence = evidenceRef.current?.midisEvidenceAt(onsetCtxMs) ?? new Set<number>();
       const tEv1 = typeof performance !== "undefined" ? performance.now() : 0;
       const useFallback = evidence.size === 0 && pdCfg.fallbackHarmonicVerifier;
 
@@ -1138,7 +1209,10 @@ export function PracticeClient({
         }
         let traceSnap = buildTraceSnapshots(r);
         if (traceSnap?.kind === "bp" && !useFallback) {
-          const dropped = basicPitchDetectorRef.current?.stabilizerDroppedMidisAt(onsetCtxMs) ?? [];
+          const dropped =
+            evidenceRef.current === basicPitchDetectorRef.current
+              ? basicPitchDetectorRef.current?.stabilizerDroppedMidisAt(onsetCtxMs) ?? []
+              : [];
           if (dropped.length) traceSnap = { ...traceSnap, stabilizerDroppedMidis: dropped };
         }
         debugCaptureRef.current.push({
@@ -1181,18 +1255,7 @@ export function PracticeClient({
       capture.setOnsetHandler(onCapturePayload);
       try {
         await capture.connect(stream, { gain: DEFAULT_PREAMP_GAIN });
-        if (!cancelled) {
-          const det = basicPitchDetectorRef.current ?? new BasicPitchDetector(ctx);
-          basicPitchDetectorRef.current = det;
-          det.attachCapture(capture);
-          det.onMetrics = (snap) => {
-            pitchDiagRef.current = snap;
-          };
-          await det.init().catch(() => {
-            /* model load failure — fall back entirely to harmonic path */
-          });
-          det.start();
-        }
+        if (!cancelled) await startNnlsOrBasicPitch(ctx, stream);
         setPlayAlongError(null);
       } catch (err) {
         if (!cancelled) setPlayAlongError(describeMicError(err));
@@ -1219,18 +1282,7 @@ export function PracticeClient({
           fileMediaElementSourceRef.current = mes;
         }
         await capture.connectFromNode(mes, { gain: 0.88, destination: tr.outputGain });
-        if (!cancelled) {
-          const det = basicPitchDetectorRef.current ?? new BasicPitchDetector(ctx);
-          basicPitchDetectorRef.current = det;
-          det.attachCapture(capture);
-          det.onMetrics = (snap) => {
-            pitchDiagRef.current = snap;
-          };
-          await det.init().catch(() => {
-            /* model load failure — fall back entirely to harmonic path */
-          });
-          det.start();
-        }
+        if (!cancelled) await startNnlsOrBasicPitch(ctx, null);
         setPlayAlongError(null);
       } catch (err) {
         if (!cancelled)
@@ -1471,6 +1523,11 @@ export function PracticeClient({
       <>
         <audio ref={fileInputAudioRef} className="hidden" crossOrigin="anonymous" playsInline preload="auto" />
         <MobilePlayShell
+        banner={
+          playAlong ? (
+            <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+          ) : null
+        }
         highway={highwayMobile}
         portrait={portrait}
         menuOpen={menuOpen}
@@ -1564,6 +1621,9 @@ export function PracticeClient({
         )}
       </div>
 
+      {playAlong ? (
+        <LiveDetectionStrip readRef={readNotesRef} caption={scoreCaption} notice={detectorNotice} />
+      ) : null}
       <div className="w-full min-w-0">{highwayDesktop}</div>
 
       <div className="w-full">{desktopControls}</div>

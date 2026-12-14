@@ -3,7 +3,7 @@ import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector
 import { FeatureFrontend, type FeatureChunk, type FeatureFrame } from "@/lib/audio-detection/dsp/frontend";
 import type { Onset } from "@/lib/audio-detection/dsp/onset";
 import type { CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
-import { mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
+import { DEFAULT_CALIBRATION_CONFIG, mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
 import type { GuitarProfile } from "@/lib/audio-detection/shared/types";
 import { midiAt, parsePositionKey, positionKey } from "@/lib/audio-detection/shared/tuning";
@@ -75,6 +75,8 @@ export class DetectionEngine {
   private sampleTap: SampleTap | null = null;
   private featureMs = 0;
   private lastTimeMs = 0;
+  /** Audio-context milliseconds of the latest onset. NaN until one arrives. */
+  private lastOnsetMs = Number.NaN;
   private sinks: EngineSinks = {};
   private boundObservation: Float32Array;
 
@@ -126,6 +128,7 @@ export class DetectionEngine {
       chunk,
       (frame) => this.consume(frame),
       (onset) => {
+        this.lastOnsetMs = onset.timeMs;
         this.tracker.addOnset(onset.timeMs, onset.flux);
         sinks.onOnset?.(onset);
       },
@@ -242,11 +245,14 @@ export class DetectionEngine {
     this.rebindObservation();
 
     const decodeStarted = performance.now();
+    const lowFlux =
+      Number.isFinite(this.lastOnsetMs) && frame.timeMs - this.lastOnsetMs >= DEFAULT_CALIBRATION_CONFIG.sustainStartMs;
     const decoded = this.decoder.decode({
       h: this.solver.solution(),
       solve: solved,
       solver: this.solver,
       sessionSevere: this.session?.severeWarnings ?? false,
+      lowFlux,
     });
     this.tracker.step(
       { frameIndex: frame.frameIndex, timeMs: frame.timeMs, gapBefore: frame.gapBefore, decode: decoded },

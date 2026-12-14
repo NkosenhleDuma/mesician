@@ -42,6 +42,14 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function gaugeOf(result: CalibrationPluckResult): { sustainMs: number; sustainRms: number; envelope: number[] } {
+  return {
+    sustainMs: result.quality.sustainMs,
+    sustainRms: result.quality.sustainRms,
+    envelope: Array.from(result.sustainEnvelope),
+  };
+}
+
 function recordsFor(
   profile: ProfileRecord,
   result: CalibrationPluckResult,
@@ -68,6 +76,8 @@ function recordsFor(
     sustainCount: result.sustainCount,
     createdAt: new Date().toISOString(),
   };
+  if (result.sustainSpectrum.length > 0) pluck.sustainSpectrum = result.sustainSpectrum;
+  if (result.sustainEnvelope.length > 0) pluck.sustainEnvelope = result.sustainEnvelope;
   if (audioId) pluck.audioId = audioId;
   const audio: AudioRecord | undefined = audioId
     ? {
@@ -259,6 +269,7 @@ export function useCalibrationLoop(args: LoopArgs): {
           verdict: "reject",
           reasons: result.reasons,
           coverage: argsRef.current.state.coverage,
+          gauge: gaugeOf(result),
         });
         const stay = await wait(FEEDBACK_MS.reject, token);
         if (stay) dispatch({ type: "FEEDBACK_DONE" });
@@ -279,6 +290,7 @@ export function useCalibrationLoop(args: LoopArgs): {
             reasons: result.reasons,
             pluckId: saved.pluck.id,
             coverage,
+            gauge: gaugeOf(result),
           });
           const stay = await wait(FEEDBACK_MS.accept, token);
           if (stay) dispatch({ type: "FEEDBACK_DONE" });
@@ -291,6 +303,7 @@ export function useCalibrationLoop(args: LoopArgs): {
           reasons: result.reasons,
           pluckId: saved.pluck.id,
           coverage,
+          gauge: gaugeOf(result),
         });
       } catch (err) {
         if (isQuota(err)) {

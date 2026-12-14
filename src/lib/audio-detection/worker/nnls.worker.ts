@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { extractPluckFrames } from "@/lib/audio-detection/calibration/frames";
+import { extractPluckFrames, rmsEnvelope } from "@/lib/audio-detection/calibration/frames";
 import { NoiseMeasurer, probePitchWindow } from "@/lib/audio-detection/calibration/noise";
 import { floatToInt16, int16ToFloat } from "@/lib/audio-detection/calibration/pcm";
 import { assessPluck } from "@/lib/audio-detection/calibration/quality";
@@ -1031,6 +1031,7 @@ async function completeCalibration(captured: CapturedPluck): Promise<void> {
       job.cfg,
       extractor,
     );
+    const envelope = rmsEnvelope(captured.pcm, captured.onsetIndex, assessed.sustainEndIndex, feature.hop);
     const fingerprint = await featureFingerprint(feature);
     if (token !== calibrationToken) return;
     const pcm = floatToInt16(captured.pcm);
@@ -1051,9 +1052,11 @@ async function completeCalibration(captured: CapturedPluck): Promise<void> {
         attackCount: frames.attackCount,
         sustain: frames.sustain,
         sustainCount: frames.sustainCount,
+        sustainSpectrum: frames.sustainMean,
+        sustainEnvelope: envelope,
         featureFingerprint: fingerprint,
       },
-      transferable([pcm, frames.attack, frames.sustain]),
+      transferable([pcm, frames.attack, frames.sustain, frames.sustainMean, envelope]),
     );
   } catch (err) {
     if (token !== calibrationToken) return;
@@ -1074,12 +1077,14 @@ async function extractAudio(msg: Extract<WorkerInbound, { type: "extractFromAudi
       attackCount: frames.attackCount,
       sustain: frames.sustain,
       sustainCount: frames.sustainCount,
+      sustainSpectrum: frames.sustainMean,
+      sustainEnvelope: rmsEnvelope(pcm, item.onsetIndex, item.sustainEndIndex, msg.feature.hop),
       featureFingerprint: fingerprint,
     };
   });
   post(
     { type: "extracted", requestId: msg.requestId, items },
-    transferable(items.flatMap((item) => [item.attack, item.sustain])),
+    transferable(items.flatMap((item) => [item.attack, item.sustain, item.sustainSpectrum, item.sustainEnvelope])),
   );
 }
 
