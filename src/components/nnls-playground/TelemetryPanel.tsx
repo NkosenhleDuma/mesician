@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { ghostButtonClass } from "@/components/nnls-calibrate/ui";
+import { frameDiagnostics } from "@/lib/audio-detection/debug/metrics";
 import { dictionarySimilarity } from "@/lib/audio-detection/nnls/similarity";
 import { fmt } from "./colors";
 import { usePlayground } from "./context";
@@ -15,6 +16,8 @@ export function TelemetryPanel() {
     setDraw({ heatmap: api.drawMeter.get("heatmap"), total: api.drawMeter.total() });
   }, []);
   const telemetry = api.telemetry;
+  const frames = api.state.mode === "trace" ? api.trace?.summaries ?? [] : api.ring.frames();
+  const stats = frameDiagnostics(frames);
   const rows: Array<[string, string]> = [
     ["Profile", api.profile?.id ?? "—"],
     ["Fingerprint", api.dictionary?.featureFingerprint ?? api.profile?.featureFingerprint ?? "—"],
@@ -39,7 +42,13 @@ export function TelemetryPanel() {
     ["Budget rate", fmt(telemetry?.budgetRate, 2)],
     ["Silent rate", fmt(telemetry?.silentRate, 2)],
     ["Refits", String(telemetry?.refitCount ?? api.displayedSummary()?.refitCount ?? "—")],
-    ["Search incomplete", String(telemetry?.searchIncompleteFrames ?? (api.displayedSummary()?.searchIncomplete ? 1 : 0))],
+    ["Search incomplete", String(telemetry?.searchIncompleteFrames ?? stats.budgetHits)],
+    ["Conflicts before", String(stats.conflictsBefore)],
+    ["Conflicts after", String(stats.conflictsAfter)],
+    ["Active positions", String(stats.activePositions)],
+    ["Verified coverage", fmt(stats.coverage, 2)],
+    ["Tracked switches", String(stats.switches)],
+    ["Budget hits", String(stats.budgetHits)],
     ["Objective residual", fmt(telemetry?.objectiveResidual ?? api.displayedSummary()?.objectiveParts?.residual, 3)],
     ["Objective lambda", fmt(telemetry?.objectiveLambda ?? api.displayedSummary()?.objectiveParts?.lambda, 3)],
     ["Objective temporal", fmt(telemetry?.objectiveTemporal ?? api.displayedSummary()?.objectiveParts?.temporal, 3)],
@@ -68,14 +77,33 @@ export function TelemetryPanel() {
         ))}
       </dl>
       {api.dictionary && api.profile ? (
-        <ul className="mt-3 max-h-40 overflow-auto text-xs text-zinc-300">
-          {dictionarySimilarity(api.dictionary, api.profile).slice(0, 12).map((row) => (
-            <li key={`${row.a}-${row.b}`}>
-              {row.a} ~ {row.b} cosine {fmt(row.cosine, 3)}
-              {row.sameMidi ? " · same MIDI" : ""}
-            </li>
-          ))}
-        </ul>
+        <div className="mt-3 max-h-48 overflow-auto">
+          <p className="mb-1 text-xs text-zinc-500">Similarity matrix. Cosine is the closest attack or sustain pair.</p>
+          <table className="w-full text-left text-xs text-zinc-300">
+            <thead className="text-zinc-500">
+              <tr>
+                <th>A</th>
+                <th>Variant</th>
+                <th>B</th>
+                <th>Variant</th>
+                <th>Cosine</th>
+                <th>MIDI</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dictionarySimilarity(api.dictionary, api.profile).slice(0, 48).map((row) => (
+                <tr key={`${row.a}-${row.b}`}>
+                  <td>{row.a}</td>
+                  <td>{row.variantA}</td>
+                  <td>{row.b}</td>
+                  <td>{row.variantB}</td>
+                  <td>{fmt(row.cosine, 3)}</td>
+                  <td>{row.sameMidi ? "same" : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : null}
       {api.benchmark ? (
         <ul className="mt-2 text-xs text-zinc-300">

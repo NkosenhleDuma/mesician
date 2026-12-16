@@ -5,7 +5,7 @@ import type { CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
 import { DEFAULT_DETECTOR_CONFIG } from "@/lib/audio-detection/shared/config";
 import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
 import { defaultProfileStrings, STANDARD_OPEN_MIDI } from "@/lib/audio-detection/shared/tuning";
-import { DetectionEngine, EngineConfigError } from "./engine";
+import { applyOnsetMu, DetectionEngine, EngineConfigError } from "./engine";
 import { createTsSolver } from "./solver-ts";
 
 const F = featureBinRange(DEFAULT_DETECTOR_CONFIG.feature).F;
@@ -44,6 +44,23 @@ function dictionary(fingerprint: string): CompiledDictionary {
     sourcePluckIds: [],
   };
 }
+
+describe("onset continuity", () => {
+  it("scales only positions whose activation rose, and falls back when none did", () => {
+    const out = new Float64Array(3);
+    expect(applyOnsetMu({ baseMu: 0.05, onsetScale: 0.25, onset: false, activation: [1, 0, 0], zPrev: [0, 0, 0], out })).toBe("none");
+    expect(out[0]).toBeCloseTo(0.05);
+    expect(
+      applyOnsetMu({ baseMu: 0.05, onsetScale: 0.25, onset: true, activation: [1, 0.01, 0], zPrev: [0, 0.01, 0], out }),
+    ).toBe("position");
+    expect(out[0]).toBeCloseTo(0.0125);
+    expect(out[1]).toBeCloseTo(0.05);
+    expect(out[2]).toBeCloseTo(0.05);
+    expect(
+      applyOnsetMu({ baseMu: 0.05, onsetScale: 0.25, onset: true, activation: [0.1, 0.1], zPrev: [0.1, 0.1], out: new Float64Array(2) }),
+    ).toBe("global");
+  });
+});
 
 describe("DetectionEngine", () => {
   it("counts frames, reports timings, and finishes with no open notes on silence", () => {

@@ -82,6 +82,8 @@ function frame(rows: Row[], opts?: { gated?: boolean }): DecodeResult {
     searchIncomplete: false,
     refitCount: 0,
     candidates: [],
+    rejections: [],
+    stringEvidence: ["silent", "silent", "silent", "silent", "silent", "silent", "silent"],
     selected,
     inspection: [],
     pitches: [...byMidi.values()],

@@ -10,6 +10,16 @@ import { Panel } from "./Panel";
 import { activeNotesAt } from "./store";
 import { useThrottledFrame } from "./useThrottledFrame";
 
+function summaryEvidence(evidence: Array<"silent" | "unresolved" | "selected"> | undefined): string {
+  if (!evidence) return "";
+  const parts: string[] = [];
+  for (let string = 6; string >= 1; string--) {
+    const state = evidence[string];
+    if (state) parts.push(`${string} ${state}`);
+  }
+  return parts.length > 0 ? ` String evidence: ${parts.join(", ")}.` : "";
+}
+
 function heatColor(t: number): string {
   const clamped = clamp01(t);
   const r = Math.round(24 + clamped * (52 - 24));
@@ -97,7 +107,11 @@ export function FretHeatmap() {
             position?.state !== "ambiguous" &&
             position?.state !== "confirmed";
           const amount =
-            state.heatmap.scale === "relative" ? clamp01(position?.rel ?? 0) : clamp01(scale > 0 ? activation / scale : 0);
+            state.heatmap.scale === "score"
+              ? clamp01(position?.score ?? 0)
+              : state.heatmap.scale === "relative"
+                ? clamp01(position?.rel ?? 0)
+                : clamp01(scale > 0 ? activation / scale : 0);
           ctx.fillStyle = absent || filteredOut ? "#18181b" : heatColor(amount);
           ctx.fillRect(x + 1, y + 1, Math.max(1, cellW - 2), Math.max(1, cellH - 2));
           if (absent) {
@@ -180,6 +194,9 @@ export function FretHeatmap() {
           <button type="button" className={state.heatmap.scale === "relative" ? "text-white" : ""} onClick={() => { scaleRef.current.at = 0; api.dispatch({ type: "setHeatmap", heatmap: { scale: "relative" } }); }}>
             Relative
           </button>
+          <button type="button" className={state.heatmap.scale === "score" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { scale: "score" } })}>
+            Score
+          </button>
           <button type="button" className={state.heatmap.layer === "raw" ? "text-white" : ""} onClick={() => api.dispatch({ type: "setHeatmap", heatmap: { layer: "raw" } })}>
             Raw
           </button>
@@ -200,10 +217,13 @@ export function FretHeatmap() {
     >
       <canvas ref={canvasRef} className="h-56 w-full" onClick={onClick} />
       <p className="mt-1 text-xs text-zinc-500">
-        {state.heatmap.scale === "relative"
-          ? `Relative to ||b||. relRef ${state.config.decoder.relRef}.`
-          : "Absolute activation, scaled by the 99th percentile."}{" "}
-        Raw and refit share the raw-activation scale. Tracked outlines are green when verified, amber when provisional, and orange while releasing.
+        {state.heatmap.scale === "score"
+          ? "Heuristic match score, from 0 to 1."
+          : state.heatmap.scale === "relative"
+            ? `Relative to ||b||. relRef ${state.config.decoder.relRef}.`
+            : "Absolute activation, scaled by the 99th percentile."}{" "}
+        Raw and refit share the raw-activation scale. Tracked outlines are green when verified, amber when held or provisional, and orange while releasing. Ambiguous cells stay dashed.
+        {summaryEvidence(api.displayedSummary()?.stringEvidence)}
       </p>
     </Panel>
   );

@@ -279,7 +279,9 @@ export type PlaygroundState = {
   traceId?: string;
   selectedFrame?: number;
   selectedCell?: CellKey;
-  heatmap: { scale: "absolute" | "relative"; layer: "raw" | "filtered"; source: "raw" | "refit" | "tracked" };
+  heatmap: { scale: "absolute" | "relative" | "score"; layer: "raw" | "filtered"; source: "raw" | "refit" | "tracked" };
+  /** When false, setting edits stay in the draft until Apply. */
+  autoApply: boolean;
   backend: SolverConfig["backend"];
   compareBasicPitch: boolean;
   captureSpectra: boolean;
@@ -336,6 +338,7 @@ export function initialPlaygroundState(): PlaygroundState {
     runState: "idle",
     mode: "live",
     heatmap: { scale: "absolute", layer: "raw", source: "raw" },
+    autoApply: true,
     backend: DEFAULT_DETECTOR_CONFIG.solver.backend,
     compareBasicPitch: false,
     captureSpectra: true,

@@ -82,6 +82,31 @@ export function ActivationTimeline() {
         ctx.fillStyle = event.note.positionStatus === "verified" ? "rgba(52,211,153,0.85)" : "rgba(251,146,60,0.35)";
         ctx.fillRect(xOf(event.note.startMs), y, Math.max(1, xOf(end) - xOf(event.note.startMs)), plotH / P);
       }
+      for (const event of events) {
+        if (event.type !== "chord") continue;
+        ctx.strokeStyle = "#38bdf8";
+        ctx.beginPath();
+        ctx.moveTo(xOf(event.chord.startMs), 0);
+        ctx.lineTo(xOf(event.chord.startMs), plotH);
+        ctx.stroke();
+      }
+      let previousRaw: Array<number | null> = [];
+      for (let frame = 0; frame < frames.length; frame++) {
+        const raw = rawFrets(trace, (frameIndex) => api.ring.activationsAt(frameIndex), frames[frame].frameIndex, frame, P, keys);
+        const tracked = frames[frame].tracked ?? [];
+        let flicker = false;
+        for (const row of tracked) {
+          if (row.fret == null || row.phase === "idle") continue;
+          const prior = previousRaw[row.string];
+          const current = raw[row.string];
+          if (prior != null && current != null && prior !== current && current !== row.fret) flicker = true;
+        }
+        previousRaw = raw;
+        if (!flicker) continue;
+        const x = (frame / frames.length) * width;
+        ctx.fillStyle = "#fbbf24";
+        ctx.fillRect(x, plotH - 4, Math.max(1, width / frames.length), 3);
+      }
       if (lane > 0) {
         const marks = api.pitches.list();
         ctx.fillStyle = "#18181b";
@@ -95,6 +120,31 @@ export function ActivationTimeline() {
       }
     });
   }, [api.state.mode, api.state.compareBasicPitch, api.trace, api.dictionary]);
+
+function rawFrets(
+  trace: { positionActivations: ArrayLike<number> } | null,
+  activationsAt: (frameIndex: number) => ArrayLike<number> | undefined,
+  frameIndex: number,
+  local: number,
+  P: number,
+  keys: readonly string[],
+): Array<number | null> {
+  const frets: Array<number | null> = [null, null, null, null, null, null, null];
+  const best = [0, 0, 0, 0, 0, 0, 0];
+  const live = trace ? undefined : activationsAt(frameIndex);
+  for (let index = 0; index < keys.length && index < P; index++) {
+    const [stringText, fretText] = keys[index].split(":");
+    const string = Number(stringText);
+    const fret = Number(fretText);
+    if (!(string >= 1 && string <= 6)) continue;
+    const value = trace ? (trace.positionActivations[local * P + index] ?? 0) : (live?.[index] ?? 0);
+    if (value > best[string]) {
+      best[string] = value;
+      frets[string] = fret;
+    }
+  }
+  return frets;
+}
 
   const onClick = (event: MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -111,7 +161,7 @@ export function ActivationTimeline() {
     <Panel title="Activation timeline">
       <canvas ref={canvasRef} className="h-40 w-full" onClick={onClick} />
       <p className="mt-1 text-xs text-zinc-500">
-        String 1 is at the top. Verified notes are solid. Unverified notes are translucent. The blue lane is live Basic Pitch.
+        String 1 is at the top. Verified notes are solid. Unverified notes are translucent. Blue lines are strums. Amber ticks are raw fret flicker while the tracked fret holds. The blue lane is live Basic Pitch.
       </p>
     </Panel>
   );

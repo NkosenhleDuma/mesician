@@ -25,6 +25,8 @@ type Slot = {
   lastEvidenceMs: number;
   localMin: number;
   provisional: boolean;
+  /** Stays true through a silence or gate release. Ambiguous evidence clears it. */
+  confirmed: boolean;
   attackBaseline?: number;
   attackOnsetMs?: number;
   attackUntilMs?: number;
@@ -56,6 +58,7 @@ function blankSlot(): Slot {
     lastEvidenceMs: 0,
     localMin: 0,
     provisional: false,
+    confirmed: false,
   };
 }
 
@@ -73,6 +76,7 @@ export class StringTracker {
   private chordCounter = 0;
   private previousMs: number | null = null;
   private chord: ChordGroup | null = null;
+  private gapMisses = 0;
 
   constructor(cfg: TrackerConfig, opts: { now: () => number; idPrefix?: string }) {
     this.cfg = cfg;
@@ -96,6 +100,7 @@ export class StringTracker {
     this.chordCounter = 0;
     this.previousMs = null;
     this.chord = null;
+    this.gapMisses = 0;
   }
 
   snapshot(): TrackedString[] {
@@ -114,14 +119,24 @@ export class StringTracker {
 
   step(frame: TrackerFrameInput, emit: (event: DetectorEvent) => void): void {
     if (frame.gapBefore) {
+      this.gapMisses += 1;
       for (const slot of this.slots) {
         if (slot.phase === "pending") this.clearPending(slot);
         else slot.pendingFrames = 0;
+      }
+      if (this.gapMisses >= this.cfg.gapGraceFrames) {
+        for (const slot of this.slots) {
+          if (slot.phase === "active" || slot.phase === "releasing") {
+            this.emitOff(slot, slot.lastEvidenceMs || frame.timeMs, "gap", emit);
+            Object.assign(slot, blankSlot());
+          }
+        }
       }
       this.previousMs = frame.timeMs;
       this.closeChord(frame.timeMs, emit, false);
       return;
     }
+    this.gapMisses = 0;
 
     const selected = new Map<StringNumber, SelectedPosition>();
     for (const row of frame.decode.selected) selected.set(row.string, row);
@@ -172,7 +187,13 @@ export class StringTracker {
   ): void {
     if (decode.gated && (slot.phase === "active" || slot.phase === "releasing")) {
       slot.pendingFrames = 0;
-      slot.provisional = true;
+      slot.pendingPosition = null;
+      slot.phase = "releasing";
+      slot.lowFrames += 1;
+      if (slot.lowFrames >= this.cfg.offFrames) {
+        this.emitOff(slot, slot.lastEvidenceMs || timeMs, "release", emit);
+        Object.assign(slot, blankSlot());
+      }
       return;
     }
     const same = evidence != null && slot.position === evidence.p && (slot.phase === "active" || slot.phase === "releasing");
@@ -183,20 +204,39 @@ export class StringTracker {
       return;
     }
 
-    if (!evidence || evidence.state !== "candidate" || evidence.score < this.cfg.enterScore) {
+    const canVerify = evidence != null && evidence.state === "candidate" && evidence.marginKnown !== false && evidence.score >= this.cfg.enterScore;
+    // A strong relative activation still reports the pitch when the fret comparison is unknown.
+    const pitchOnly = evidence != null && !canVerify && evidence.rel >= this.cfg.enterScore * 0.6;
+    if (!canVerify && !pitchOnly) {
       this.clearPending(slot);
       return;
     }
+    if (!evidence) return;
     if (slot.pendingPosition === evidence.p) slot.pendingFrames += 1;
     else {
       slot.pendingPosition = evidence.p;
       slot.pendingFrames = 1;
     }
     this.remember(slot, evidence, timeMs, true);
-    if (slot.pendingFrames >= this.cfg.onFrames) this.confirm(slot, evidence, timeMs, emit);
+    if (slot.pendingFrames < this.cfg.onFrames) return;
+    if (canVerify) this.confirm(slot, evidence, timeMs, emit);
+    else this.openUnverified(slot, evidence, timeMs, emit);
   }
 
   private holdOrSwitch(slot: Slot, evidence: SelectedPosition | undefined, timeMs: number, emit: (event: DetectorEvent) => void): void {
+    if (evidence && evidence.state !== "candidate") {
+      slot.pendingFrames = 0;
+      slot.pendingPosition = null;
+      slot.provisional = true;
+      if (evidence.p === slot.position && evidence.score >= this.cfg.exitScore) {
+        this.remember(slot, evidence, timeMs, false);
+        slot.phase = "active";
+        slot.lowFrames = 0;
+        slot.provisional = true;
+      }
+      return;
+    }
+
     const supported = evidence && evidence.p === slot.position && evidence.score >= this.cfg.exitScore;
     if (supported && evidence) {
       this.remember(slot, evidence, timeMs, false);
@@ -210,7 +250,10 @@ export class StringTracker {
     }
 
     if (evidence && evidence.p !== slot.position && evidence.state === "candidate") {
-      const ahead = evidence.activation >= slot.activation * (1 + this.cfg.switchAdvantage);
+      const comparison = evidence.switchEvidence;
+      const ahead =
+        comparison?.known === true &&
+        comparison.challengerActivation >= comparison.incumbentActivation * (1 + this.cfg.switchAdvantage);
       if (slot.pendingPosition === evidence.p && ahead) slot.pendingFrames += 1;
       else {
         slot.pendingPosition = evidence.p;
@@ -228,7 +271,6 @@ export class StringTracker {
 
     slot.pendingFrames = 0;
     slot.pendingPosition = null;
-    slot.provisional = true;
     slot.phase = "releasing";
     slot.lowFrames += 1;
     if (slot.lowFrames >= this.cfg.offFrames) {
@@ -238,10 +280,25 @@ export class StringTracker {
     }
   }
 
+  private openUnverified(slot: Slot, evidence: SelectedPosition, timeMs: number, emit: (event: DetectorEvent) => void): void {
+    this.remember(slot, evidence, timeMs, true);
+    slot.phase = "active";
+    slot.provisional = true;
+    slot.confirmed = false;
+    slot.lowFrames = 0;
+    slot.pendingFrames = 0;
+    slot.pendingPosition = null;
+    slot.noteId = this.idPrefix + (++this.noteCounter);
+    slot.localMin = evidence.activation;
+    slot.startMs = this.onsetStart(timeMs);
+    emit({ type: "note_on", note: this.makeNote(slot) });
+  }
+
   private confirm(slot: Slot, evidence: SelectedPosition, timeMs: number, emit: (event: DetectorEvent) => void): void {
     this.remember(slot, evidence, timeMs, true);
     slot.phase = "active";
     slot.provisional = false;
+    slot.confirmed = true;
     slot.lowFrames = 0;
     slot.pendingFrames = 0;
     slot.pendingPosition = null;
@@ -280,6 +337,7 @@ export class StringTracker {
     slot.localMin = evidence.activation;
     slot.phase = "active";
     slot.provisional = false;
+    slot.confirmed = true;
     slot.lowFrames = 0;
     const note = this.makeNote(slot);
     emit({ type: "note_on", note });
@@ -307,22 +365,23 @@ export class StringTracker {
   }
 
   private makeNote(slot: Slot, endMs?: number, endReason?: DetectorNote["endReason"]): DetectorNote {
+    const verified = slot.confirmed;
     const note: DetectorNote = {
       id: slot.noteId,
       pitchMidi: slot.midi,
       startMs: slot.startMs,
       source: "nnls",
-      positionStatus: slot.provisional ? "unverified" : "verified",
+      positionStatus: verified ? "verified" : "unverified",
       amplitude: slot.activation,
       matchScore: slot.score,
       scoreKind: "heuristic",
       emittedAtMs: this.now(),
-      provisional: slot.provisional,
+      provisional: !verified,
     };
     if (slot.sustainShare !== undefined) note.sustainShare = slot.sustainShare;
     if (endMs !== undefined) note.endMs = endMs;
     if (endReason) note.endReason = endReason;
-    if (!slot.provisional && slot.fret != null) {
+    if (verified && slot.fret != null) {
       const position: Position = { string: this.stringOf(slot), fret: slot.fret, pitchMidi: slot.midi };
       note.position = position;
     }

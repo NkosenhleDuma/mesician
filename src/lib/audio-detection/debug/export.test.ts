@@ -12,6 +12,9 @@ function trace(): TraceRecord {
     source: "offline",
     sourceSampleRate: 22050,
     pcm: Int16Array.from([0, 1000, -1000]),
+    guitarProfileId: "g1",
+    detectorProfileId: "d1",
+    detectorRevision: 4,
     durationMs: 30,
     config: DEFAULT_DETECTOR_CONFIG,
     backend: "ts",
@@ -61,6 +64,9 @@ describe("trace export", () => {
     expect(first).toBe(second);
     expect(first).not.toContain("emittedAtMs");
     expect(first).toContain("mesician-nnls-trace");
+    expect(first).toContain("\"guitarProfileId\":\"g1\"");
+    expect(first).toContain("\"detectorProfileId\":\"d1\"");
+    expect(first).toContain("\"detectorRevision\":4");
     expect(buildLongCsv(row, null, { from: 0, to: 1 })).toContain("6,0,0.5");
     expect(buildFramesCsv(row, { from: 0, to: 1 })).toContain("ok,2");
     expect(buildWav(row, { from: 0, to: 1 }).size).toBeGreaterThan(44);

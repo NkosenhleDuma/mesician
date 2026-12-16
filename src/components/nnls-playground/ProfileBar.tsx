@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ProfileManager } from "@/components/nnls-calibrate/ProfileManager";
 import { fieldClass, ghostButtonClass, primaryButtonClass } from "@/components/nnls-calibrate/ui";
 import type { ProfileRecord } from "@/lib/audio-detection/profiles/schema";
@@ -13,6 +13,7 @@ export function ProfileBar() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const { state, profile, dictionary } = api;
+  const importRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -68,6 +69,36 @@ export function ProfileBar() {
         <button type="button" className={ghostButtonClass} disabled={!state.detectorDirty} onClick={() => api.revertDetector()}>
           Revert
         </button>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.saveDetectorAs()}>
+          Save as
+        </button>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.renameDetectorProfile()}>
+          Rename
+        </button>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.resetDetectorProfile()}>
+          Reset
+        </button>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.exportDetectorProfile()}>
+          Export
+        </button>
+        <button type="button" className={ghostButtonClass} onClick={() => importRef.current?.click()}>
+          Import
+        </button>
+        <button type="button" className={ghostButtonClass} onClick={() => void api.deleteDetectorProfile()}>
+          Delete
+        </button>
+        <input
+          ref={importRef}
+          type="file"
+          accept="application/json,.json"
+          className="hidden"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (!file) return;
+            void file.text().then((json) => api.importDetectorProfile(json));
+          }}
+        />
         <label className="flex min-h-11 items-center gap-2 text-sm text-zinc-200">
           <input
             type="checkbox"

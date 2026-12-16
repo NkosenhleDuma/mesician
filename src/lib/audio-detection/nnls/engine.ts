@@ -3,7 +3,7 @@ import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector
 import { FeatureFrontend, type FeatureChunk, type FeatureFrame } from "@/lib/audio-detection/dsp/frontend";
 import type { Onset } from "@/lib/audio-detection/dsp/onset";
 import type { CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
-import { DEFAULT_CALIBRATION_CONFIG, mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
+import { DEFAULT_CALIBRATION_CONFIG, effectiveTemporalMu, mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
 import type { GuitarProfile } from "@/lib/audio-detection/shared/types";
 import { midiAt, parsePositionKey, positionKey } from "@/lib/audio-detection/shared/tuning";
@@ -55,6 +55,50 @@ export interface EngineSinks {
 }
 
 type SampleTap = (samples: Float32Array, count: number, firstAnalysisSample: number) => void;
+
+export type OnsetMuMode = "none" | "position" | "global";
+
+/**
+ * Full continuity, then a lighter weight where this frame's raw activation rose.
+ * A broadband onset that matches no position scales every weight.
+ */
+export function applyOnsetMu(args: {
+  baseMu: number;
+  onsetScale: number;
+  onset: boolean;
+  activation: ArrayLike<number>;
+  zPrev: ArrayLike<number>;
+  out: Float64Array;
+}): OnsetMuMode {
+  const count = args.out.length;
+  if (!(args.baseMu > 0)) {
+    args.out.fill(0);
+    return "none";
+  }
+  args.out.fill(args.baseMu);
+  if (!args.onset) return "none";
+  const rose = new Uint8Array(count);
+  let any = false;
+  for (let position = 0; position < count; position++) {
+    const current = args.activation[position] ?? 0;
+    const previous = args.zPrev[position] ?? 0;
+    const rise = current - previous;
+    const floor = Math.max(1e-4, 0.15 * Math.max(current, previous));
+    if (current > previous && rise > floor) {
+      rose[position] = 1;
+      any = true;
+    }
+  }
+  const scale = args.onsetScale;
+  if (!any) {
+    for (let position = 0; position < count; position++) args.out[position] = args.baseMu * scale;
+    return "global";
+  }
+  for (let position = 0; position < count; position++) {
+    if (rose[position]) args.out[position] = args.baseMu * scale;
+  }
+  return "position";
+}
 
 /**
  * One decode path for live input, offline analysis, and later benchmarks.
@@ -250,23 +294,46 @@ export class DetectionEngine {
     this.sinks.onEvent?.({ type: "detector_discontinuity", timeMs: this.lastTimeMs, reason });
   }
 
-  private applyTemporal(timeMs: number, gap: boolean): void {
-    const weight = this.config.solver.temporalMu;
+  private onsetInWindow(timeMs: number): boolean {
+    const age = timeMs - this.lastOnsetMs;
+    return Number.isFinite(this.lastOnsetMs) && age >= 0 && age <= this.config.tracker.onsetWindowMs;
+  }
+
+  private aggregatePositions(h: ArrayLike<number>): Float64Array {
+    const activation = new Float64Array(this.P);
+    for (let column = 0; column < this.K; column++) {
+      const position = this.columnPosition[column] ?? -1;
+      const value = h[column] ?? 0;
+      if (position >= 0 && position < this.P && value > 0) activation[position] += value;
+    }
+    return activation;
+  }
+
+  private bindTemporal(timeMs: number, gap: boolean, activation?: ArrayLike<number>): OnsetMuMode {
+    const weight = effectiveTemporalMu(this.config.solver);
     if (gap || !this.haveHistory || !(weight > 0)) {
       this.solver.setTemporal(null);
-      return;
+      return "none";
     }
-    this.muScratch.fill(weight);
-    const age = timeMs - this.lastOnsetMs;
-    if (Number.isFinite(this.lastOnsetMs) && age >= 0 && age <= this.config.tracker.onsetWindowMs) {
-      const scale = this.config.solver.onsetMuScale;
-      for (let position = 0; position < this.P; position++) this.muScratch[position] *= scale;
+    let mode: OnsetMuMode = "none";
+    if (activation) {
+      mode = applyOnsetMu({
+        baseMu: weight,
+        onsetScale: this.config.solver.onsetMuScale,
+        onset: this.onsetInWindow(timeMs),
+        activation,
+        zPrev: this.zPrev,
+        out: this.muScratch,
+      });
+    } else {
+      this.muScratch.fill(weight);
     }
     this.solver.setTemporal({
       mu: this.muScratch,
       zPrev: this.zPrev,
       columnPosition: this.columnPosition,
     });
+    return mode;
   }
 
   private rememberHistory(gap: boolean, status: string, decoded: { selectionByString: Array<number | null>; refitActivations: Float32Array; positionActivations: Float32Array }): void {
@@ -328,8 +395,16 @@ export class DetectionEngine {
     const featureMs = this.featureMs;
     this.featureMs = 0;
     const solverStarted = performance.now();
-    this.applyTemporal(frame.timeMs, frame.gapBefore);
-    const solved = this.solver.solve(solverParams(this.config.solver), this.config.solver.warmStart && !frame.gapBefore);
+    let onsetMu = this.bindTemporal(frame.timeMs, frame.gapBefore);
+    const warm = this.config.solver.warmStart && !frame.gapBefore;
+    let solved = this.solver.solve(solverParams(this.config.solver), warm);
+    if (onsetMu === "none" && !frame.gapBefore && this.haveHistory && effectiveTemporalMu(this.config.solver) > 0 && solved.status === "ok") {
+      onsetMu = this.bindTemporal(frame.timeMs, false, this.aggregatePositions(this.solver.solution()));
+      const scale = this.config.solver.onsetMuScale;
+      if (onsetMu !== "none" && scale !== 1) {
+        solved = this.solver.solve(solverParams(this.config.solver), true);
+      }
+    }
     const solverMs = performance.now() - solverStarted;
     this.rebindObservation();
 
@@ -344,6 +419,7 @@ export class DetectionEngine {
       lowFlux,
       previousSelection: this.previousSelection,
       deterministicBudget: this.mode === "offline",
+      tol: this.config.solver.tol,
     });
     this.tracker.step(
       { frameIndex: frame.frameIndex, timeMs: frame.timeMs, gapBefore: frame.gapBefore, decode: decoded },
@@ -378,6 +454,8 @@ export class DetectionEngine {
         temporal: solved.temporal ?? 0,
         lambda: solved.objective - 0.5 * solved.residual2 - (solved.temporal ?? 0),
       },
+      onsetMu,
+      stringEvidence: decoded.stringEvidence,
     };
     this.sinks.onSummary?.(summary);
     this.sinks.onFrameData?.(
@@ -400,7 +478,8 @@ function solverObjectiveChanged(previous: DetectorConfig["solver"], next: Detect
     previous.tol !== next.tol ||
     previous.warmStart !== next.warmStart ||
     previous.temporalMu !== next.temporalMu ||
-    previous.onsetMuScale !== next.onsetMuScale
+    previous.onsetMuScale !== next.onsetMuScale ||
+    previous.temporalEnabled !== next.temporalEnabled
   );
 }
 

@@ -5,9 +5,13 @@ import { fieldClass, ghostButtonClass, primaryButtonClass } from "@/components/n
 import { mergeDetectorConfig, type DeepPartial, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import {
   DETECTOR_SETTINGS,
+  SETTING_PANELS,
   effectLabel,
   frameSpanMs,
+  legacySettingValue,
+  settingPanel,
   settingValue,
+  stabilisedSettingValue,
   type DetectorSetting,
   type SettingValue,
 } from "@/lib/audio-detection/shared/detector-settings";
@@ -79,19 +83,44 @@ export function SettingsPanel() {
       extra={
         <span className="text-xs text-zinc-400">
           {api.state.detectorDirty ? "Unsaved" : "Saved"}
+          {" · "}applied r{api.state.appliedRevision}
           {api.state.configRevision > api.state.appliedRevision ? " · sending" : ""}
         </span>
       }
     >
       <div className="space-y-3 text-xs text-zinc-300" onPointerUp={() => api.flushConfig()} onPointerCancel={() => api.flushConfig()}>
+        <label className="flex items-center gap-2 text-zinc-200">
+          <input
+            type="checkbox"
+            checked={api.state.autoApply}
+            onChange={(event) => {
+              api.dispatch({ type: "patch", patch: { autoApply: event.target.checked } });
+              if (event.target.checked) api.applyPending();
+            }}
+          />
+          Auto-apply
+        </label>
+        {api.state.autoApply ? null : (
+          <button type="button" className={primaryButtonClass} onClick={() => api.applyPending()}>
+            Apply
+          </button>
+        )}
+        <label className="flex items-center gap-2 text-zinc-200">
+          <input
+            type="checkbox"
+            checked={api.state.captureSpectra}
+            onChange={(event) => api.dispatch({ type: "setCaptureSpectra", captureSpectra: event.target.checked })}
+          />
+          Capture spectra
+        </label>
         <p className="break-all text-zinc-500">
           {fingerprint || "…"} · {blocked ? "Dictionary mismatch — rebuild before this feature grid can run" : "Dictionary matches"}
         </p>
-        {(["feature", "solver", "decoder", "tracker"] as const).map((group) => (
-          <div key={group}>
-            <h3 className="mb-1 font-medium capitalize text-zinc-100">{group}</h3>
+        {SETTING_PANELS.map((panel) => (
+          <div key={panel}>
+            <h3 className="mb-1 font-medium capitalize text-zinc-100">{panel}</h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {DETECTOR_SETTINGS.filter((setting) => setting.group === group).map((setting) => (
+              {DETECTOR_SETTINGS.filter((setting) => settingPanel(setting) === panel).map((setting) => (
                 <SettingControl
                   key={`${setting.group}.${setting.key}`}
                   setting={setting}
@@ -113,6 +142,11 @@ export function SettingsPanel() {
       </div>
     </Panel>
   );
+}
+
+function formatSetting(value: SettingValue): string {
+  if (typeof value === "number") return Number.isInteger(value) ? String(value) : value.toPrecision(3);
+  return String(value);
 }
 
 function SettingControl({
@@ -199,7 +233,7 @@ function SettingControl({
         </span>
       )}
       <span className="mt-1 block text-zinc-500">
-        {setting.explanation}
+        Legacy {formatSetting(legacySettingValue(setting))} · Stabilised {formatSetting(stabilisedSettingValue(setting))} · Effective {formatSetting(value)}. {setting.explanation}
         {span != null ? ` About ${span.toFixed(0)} ms at this hop.` : ""} {effectLabel(setting.effect)}.
       </span>
     </label>

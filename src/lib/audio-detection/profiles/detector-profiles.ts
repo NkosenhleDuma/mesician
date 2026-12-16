@@ -67,9 +67,20 @@ const DetectorProfileFileSchema = z.object({
   }),
 });
 
+function omittedTemporalFlag(input: unknown): boolean {
+  if (!input || typeof input !== "object") return false;
+  const solver = (input as { solver?: unknown }).solver;
+  if (!solver || typeof solver !== "object") return false;
+  return !Object.prototype.hasOwnProperty.call(solver, "temporalEnabled");
+}
+
 function parseSettings(input: unknown, base: DetectorConfig = LEGACY_DETECTOR_CONFIG): DetectorConfig {
   if (!input || typeof input !== "object") throw new Error("Detector settings are missing");
-  return mergeDetectorConfig(base, input as DeepPartial<DetectorConfig>);
+  const merged = mergeDetectorConfig(base, input as DeepPartial<DetectorConfig>);
+  if (omittedTemporalFlag(input) && merged.solver.temporalMu > 0) {
+    merged.solver = { ...merged.solver, temporalEnabled: true };
+  }
+  return merged;
 }
 
 export function exportDetectorProfile(profile: DetectorProfileRecord): string {
@@ -106,11 +117,15 @@ export function parseDetectorProfileFile(json: string): DetectorProfileRecord {
 type Db = IDBPDatabase<DetectorDB>;
 
 export function detectorProfileApi(database: () => Promise<Db>) {
+  function hydrate(row: DetectorProfileRecord): DetectorProfileRecord {
+    return { ...row, settings: parseSettings(row.settings) };
+  }
+
   async function rows(): Promise<DetectorProfileRecord[]> {
     const connection = await database();
     const stored = await connection.getAll("detectorProfiles");
     stored.sort((a, b) => a.name.localeCompare(b.name));
-    return stored;
+    return stored.map(hydrate);
   }
 
   return {
@@ -129,7 +144,7 @@ export function detectorProfileApi(database: () => Promise<Db>) {
       try {
         const connection = await database();
         const row = await connection.get("detectorProfiles", id);
-        return row ? { ...row, builtin: false } : undefined;
+        return row ? { ...hydrate(row), builtin: false } : undefined;
       } catch (error) {
         throw toStorageError(error);
       }

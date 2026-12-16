@@ -45,6 +45,7 @@ import {
   type SolverConfig,
 } from "@/lib/audio-detection/shared/config";
 import { canonicalFeatureJson, featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
+import { LEGACY_PRESET_ID } from "@/lib/audio-detection/shared/detector-settings";
 import type { SolverBackendName } from "@/lib/audio-detection/shared/types";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
 import type { FrameDetailMessage, RecordingMessage } from "@/lib/audio-detection/worker/nnls-worker-client";
@@ -79,6 +80,8 @@ export type ComparisonRun = {
   events: EventDiff;
   timingA: TimingStats;
   timingB: TimingStats;
+  summariesA: FrameSummary[];
+  summariesB: FrameSummary[];
 };
 
 export type PlaygroundApi = {
@@ -130,9 +133,16 @@ export type PlaygroundApi = {
   applyRuntime: (partial: DeepPartial<DetectorConfig>) => void;
   flushConfig: () => void;
   selectDetectorProfile: (id: string) => Promise<void>;
-  duplicateDetectorProfile: () => Promise<void>;
+  duplicateDetectorProfile: (name?: string) => Promise<void>;
   saveDetectorProfile: () => Promise<void>;
+  saveDetectorAs: () => Promise<void>;
+  renameDetectorProfile: () => Promise<void>;
+  deleteDetectorProfile: () => Promise<void>;
+  resetDetectorProfile: () => Promise<void>;
+  exportDetectorProfile: () => Promise<void>;
+  importDetectorProfile: (json: string) => Promise<void>;
   revertDetector: () => void;
+  applyPending: () => void;
   rebuildFeature: (feature: FeatureConfig) => Promise<void>;
   resetConfig: () => void;
   saveExperiment: (name: string) => void;
@@ -630,6 +640,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   };
 
   const flushConfig = () => {
+    if (!stateRef.current.autoApply) return;
     commitConfig();
   };
 
@@ -663,7 +674,13 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     const dirty = JSON.stringify(next) !== JSON.stringify(stateRef.current.savedConfig);
     dispatch({ type: "setConfig", config: next, dirty });
     window.clearTimeout(commitTimer.current);
+    if (!stateRef.current.autoApply) return;
     commitTimer.current = window.setTimeout(commitConfig, 150);
+    if (modeRef.current === "trace") scheduleReanalyze();
+  };
+
+  const applyPending = () => {
+    commitConfig();
     if (modeRef.current === "trace") scheduleReanalyze();
   };
 
@@ -676,17 +693,89 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     adoptDetector(row.id, row.settings, profileRef.current?.id);
   };
 
-  const duplicateDetectorProfile = async () => {
+  const duplicateDetectorProfile = async (name?: string) => {
     const current = stateRef.current;
     const source = detectorProfilesRef.current.find((row) => row.id === current.detectorProfileId);
-    const name = `${source?.name ?? "Detector"} copy`;
+    const chosen = name?.trim() || `${source?.name ?? "Detector"} copy`;
     const row = await repo.createDetectorProfile({
-      name,
+      name: chosen,
       settings: configRef.current,
       basedOnPreset: source?.builtin ? source.id : source?.basedOnPreset,
     });
     setDetectorProfiles(await repo.listDetectorProfiles());
     adoptDetector(row.id, row.settings, profileRef.current?.id);
+  };
+
+  const saveDetectorAs = async () => {
+    const source = detectorProfilesRef.current.find((row) => row.id === stateRef.current.detectorProfileId);
+    const name = window.prompt("Save detector profile as", `${source?.name ?? "Detector"} copy`);
+    if (!name?.trim()) return;
+    await duplicateDetectorProfile(name.trim());
+  };
+
+  const renameDetectorProfile = async () => {
+    const current = detectorProfilesRef.current.find((row) => row.id === stateRef.current.detectorProfileId);
+    if (!current || current.builtin) {
+      dispatch({ type: "patch", patch: { error: "Duplicate a built-in preset before renaming it." } });
+      return;
+    }
+    const name = window.prompt("Rename detector profile", current.name);
+    if (!name?.trim()) return;
+    try {
+      await repo.renameDetectorProfile(current.id, name.trim());
+      setDetectorProfiles(await repo.listDetectorProfiles());
+    } catch (err) {
+      dispatch({ type: "patch", patch: { error: errorText(err) } });
+    }
+  };
+
+  const deleteDetectorProfile = async () => {
+    const current = detectorProfilesRef.current.find((row) => row.id === stateRef.current.detectorProfileId);
+    if (!current || current.builtin) {
+      dispatch({ type: "patch", patch: { error: "Built-in presets cannot be deleted." } });
+      return;
+    }
+    if (!window.confirm(`Delete detector profile “${current.name}”?`)) return;
+    try {
+      await repo.deleteDetectorProfile(current.id);
+      setDetectorProfiles(await repo.listDetectorProfiles());
+      await selectDetectorProfile(LEGACY_PRESET_ID);
+    } catch (err) {
+      dispatch({ type: "patch", patch: { error: errorText(err) } });
+    }
+  };
+
+  const resetDetectorProfile = async () => {
+    const id = stateRef.current.detectorProfileId;
+    try {
+      const row = await repo.resetDetectorProfile(id);
+      setDetectorProfiles(await repo.listDetectorProfiles());
+      adoptDetector(row.id, row.settings, profileRef.current?.id);
+    } catch (err) {
+      dispatch({ type: "patch", patch: { error: errorText(err) } });
+    }
+  };
+
+  const exportDetectorProfileFile = async () => {
+    const id = stateRef.current.detectorProfileId;
+    try {
+      const json = await repo.exportDetectorProfile(id);
+      const source = detectorProfilesRef.current.find((row) => row.id === id);
+      const safe = (source?.name ?? "detector").replace(/[^\w.-]+/g, "-");
+      downloadText(json, `${safe}.detector.json`, "application/json");
+    } catch (err) {
+      dispatch({ type: "patch", patch: { error: errorText(err) } });
+    }
+  };
+
+  const importDetectorProfileFile = async (json: string) => {
+    try {
+      const row = await repo.importDetectorProfile(json);
+      setDetectorProfiles(await repo.listDetectorProfiles());
+      adoptDetector(row.id, row.settings, profileRef.current?.id);
+    } catch (err) {
+      dispatch({ type: "patch", patch: { error: errorText(err) } });
+    }
   };
 
   const saveDetectorProfile = async () => {
@@ -1148,6 +1237,8 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         events: diffEvents(resultA.events, resultB.events),
         timingA: timingStats(resultA.summaries),
         timingB: timingStats(resultB.summaries),
+        summariesA: resultA.summaries,
+        summariesB: resultB.summaries,
       });
       dispatch({ type: "patch", patch: { compareOpen: true, runState: "offline", progress: undefined, error: undefined } });
     } catch (err) {
@@ -1362,7 +1453,14 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     selectDetectorProfile,
     duplicateDetectorProfile,
     saveDetectorProfile,
+    saveDetectorAs,
+    renameDetectorProfile,
+    deleteDetectorProfile,
+    resetDetectorProfile,
+    exportDetectorProfile: exportDetectorProfileFile,
+    importDetectorProfile: importDetectorProfileFile,
     revertDetector,
+    applyPending,
     rebuildFeature,
     resetConfig,
     saveExperiment,

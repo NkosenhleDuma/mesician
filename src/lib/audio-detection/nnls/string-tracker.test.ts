@@ -47,6 +47,8 @@ function decoded(selected: SelectedPosition[], over: Partial<DecodeResult> = {})
     searchIncomplete: false,
     refitCount: 1,
     candidates: [],
+    rejections: [],
+    stringEvidence: ["silent", "silent", "silent", "silent", "silent", "silent", "silent"],
     positionAt: () => {
       throw new Error("unused");
     },
@@ -75,6 +77,17 @@ function ons(events: DetectorEvent[]) {
   return events.filter((event) => event.type === "note_on");
 }
 
+function compared(base: SelectedPosition, incumbentActivation: number): SelectedPosition {
+  return {
+    ...base,
+    switchEvidence: {
+      incumbentActivation,
+      challengerActivation: base.activation,
+      known: true,
+    },
+  };
+}
+
 describe("string tracker", () => {
   const openLow = row({ p: 0, string: 6 as StringNumber, fret: 0, midi: 40 });
   const second = row({ p: 1, string: 6 as StringNumber, fret: 2, midi: 42, activation: 1.1, score: 0.8 });
@@ -84,8 +97,8 @@ describe("string tracker", () => {
     const session = run();
     session.step([openLow]);
     session.step([openLow]);
-    session.step([second]);
-    session.step([second]);
+    session.step([compared(second, 1)]);
+    session.step([compared(second, 1)]);
     expect(ons(session.events)).toHaveLength(1);
     expect(session.tracker.snapshot().find((item) => item.string === 6)?.fret).toBe(0);
   });
@@ -94,9 +107,9 @@ describe("string tracker", () => {
     const session = run();
     session.step([openLow]);
     session.step([openLow]);
-    session.step([strong]);
-    session.step([strong]);
-    session.step([strong]);
+    session.step([compared(strong, 1)]);
+    session.step([compared(strong, 1)]);
+    session.step([compared(strong, 1)]);
     const notes = ons(session.events);
     expect(notes).toHaveLength(2);
     expect(notes[1]?.type === "note_on" && notes[1].note.position?.fret).toBe(2);
@@ -148,14 +161,74 @@ describe("string tracker", () => {
     expect(session.tracker.snapshot().find((item) => item.string === 6)?.phase).toBe("idle");
   });
 
-  it("does not treat a dropped frame as a low-evidence frame", () => {
+  it("does not treat one dropped frame as a release", () => {
+    const session = run();
+    session.step([openLow]);
+    session.step([openLow]);
+    session.step([], 30, true);
+    expect(session.events.some((event) => event.type === "note_off")).toBe(false);
+    expect(session.tracker.snapshot().find((item) => item.string === 6)?.phase).toBe("active");
+  });
+
+  it("ends a note after the gap grace without counting it as a musical release", () => {
     const session = run();
     session.step([openLow]);
     session.step([openLow]);
     session.step([], 30, true);
     session.step([], 40, true);
-    session.step([], 50, true);
+    const off = session.events.find((event) => event.type === "note_off");
+    expect(off?.type === "note_off" && off.note.endReason).toBe("gap");
+  });
+
+  it("keeps an unknown margin unverified while still reporting the pitch", () => {
+    const session = run();
+    const unknown = row({ ...openLow, marginKnown: false });
+    session.step([unknown]);
+    session.step([unknown]);
+    const opened = ons(session.events);
+    expect(opened).toHaveLength(1);
+    const note = opened[0]?.type === "note_on" ? opened[0].note : undefined;
+    expect(note?.positionStatus).toBe("unverified");
+    expect(note?.position).toBeUndefined();
+    expect(note?.pitchMidi).toBe(openLow.midi);
+  });
+
+  it("does not switch when the incumbent was not refitted", () => {
+    const session = run();
+    session.step([openLow]);
+    session.step([openLow]);
+    session.step([strong]);
+    session.step([strong]);
+    session.step([strong]);
+    expect(ons(session.events)).toHaveLength(1);
+    expect(session.tracker.snapshot().find((item) => item.string === 6)?.fret).toBe(0);
+  });
+
+  it("keeps an ambiguous challenger from releasing or replacing the note", () => {
+    const session = run();
+    session.step([openLow]);
+    session.step([openLow]);
+    const ambiguous = row({ p: 1, string: 6 as StringNumber, fret: 2, midi: 42, state: "ambiguous", score: 0.9 });
+    session.step([ambiguous]);
+    session.step([ambiguous]);
+    session.step([ambiguous]);
     expect(session.events.some((event) => event.type === "note_off")).toBe(false);
+    const slot = session.tracker.snapshot().find((item) => item.string === 6);
+    expect(slot?.fret).toBe(0);
+    expect(slot?.provisional).toBe(true);
+  });
+
+  it("releases after a sustained gate", () => {
+    const gated = run();
+    gated.step([openLow], 0);
+    gated.step([openLow], 10);
+    for (const timeMs of [20, 30, 40]) {
+      gated.tracker.step(
+        { frameIndex: timeMs, timeMs, gapBefore: false, decode: decoded([openLow], { gated: true }) },
+        (event) => gated.events.push(event),
+      );
+    }
+    expect(gated.events.some((event) => event.type === "note_off" && event.note.endReason === "release")).toBe(true);
   });
 
   it("emits nothing when tracking is reset", () => {

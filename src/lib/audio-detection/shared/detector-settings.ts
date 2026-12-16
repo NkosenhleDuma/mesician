@@ -8,6 +8,7 @@ export const LEGACY_PRESET_ID = "builtin:legacy";
 export const STABILISED_PRESET_ID = "builtin:stabilised";
 
 export type SettingGroup = "feature" | "solver" | "decoder" | "tracker";
+export type SettingPanel = "solver" | "constraints" | "temporal" | "confidence" | "analysis";
 export type SettingKind = "number" | "boolean" | "enum";
 
 export type SettingEffect = {
@@ -68,6 +69,7 @@ export const DETECTOR_SETTINGS: readonly DetectorSetting[] = [
   { group: "solver", key: "timeBudgetMs", label: "Solver budget", unit: "ms", explanation: "Wall-clock cap on a full solve. Checked once per sweep.", kind: "number", min: 0.5, max: 100, step: 0.5, effect: warm },
   { group: "solver", key: "silenceGateFactor", label: "Silence gate", explanation: "Skip the solve when the frame is this many noise-norms quieter than the floor. Zero disables it.", kind: "number", min: 0, max: 20, step: 0.1, effect: none },
   { group: "solver", key: "warmStart", label: "Warm start", explanation: "Reuse the previous coefficients on the next contiguous frame.", kind: "boolean", effect: warm },
+  { group: "solver", key: "temporalEnabled", label: "Temporal regularisation", explanation: "Applies position continuity. Off keeps the mu value but uses zero for the solve.", kind: "boolean", effect: warm },
   { group: "solver", key: "temporalMu", label: "Position continuity mu", explanation: "Pulls position energy toward the previous frame. Zero reproduces the unregularised objective. Normalised dictionary units.", kind: "number", min: 0, max: 1, step: 0.005, effect: warm },
   { group: "solver", key: "onsetMuScale", label: "Onset continuity multiplier", explanation: "Scales mu on a broadband onset so a new attack is not held to the previous position.", kind: "number", min: 0, max: 1, step: 0.05, effect: warm },
   { group: "decoder", key: "constrained", label: "Constrained decoder", explanation: "Refit at most one fret per string. Off keeps the legacy argmax decoder.", kind: "boolean", effect: track },
@@ -80,6 +82,7 @@ export const DETECTOR_SETTINGS: readonly DetectorSetting[] = [
   { group: "decoder", key: "alternatives", label: "Alternative evaluation", explanation: "Compare each selected fret with the best hypothesis that drops it.", kind: "boolean", effect: track },
   { group: "decoder", key: "minCostMargin", label: "Minimum alternative cost margin", explanation: "Normalised cost gap required before a position is treated as distinguished.", kind: "number", min: 0, max: 0.2, step: 0.001, effect: track },
   { group: "decoder", key: "minRemovalFitGain", label: "Minimum removal fit gain", explanation: "Normalised residual-squared improvement required to treat a fret as spectrally supported.", kind: "number", min: 0, max: 0.1, step: 0.001, effect: track },
+  { group: "decoder", key: "residualCandidates", label: "Residual candidates", explanation: "Extra positions recovered from the full-solve residual. They still have to win a refit. Zero disables recovery.", kind: "number", min: 0, max: 4, step: 1, effect: track },
   { group: "decoder", key: "relMin", label: "Relative activation enter", explanation: "Minimum activation relative to the observation norm.", kind: "number", min: 0, max: 1, step: 0.01, effect: track },
   { group: "decoder", key: "absMinFactor", label: "Leakage factor", explanation: "Multiplies the per-position leakage threshold.", kind: "number", min: 0, max: 20, step: 0.1, effect: track },
   { group: "decoder", key: "stringMargin", label: "String margin", explanation: "Legacy decoder: how far the best fret must lead the second.", kind: "number", min: 0, max: 1, step: 0.01, effect: track },
@@ -105,6 +108,34 @@ export const DETECTOR_SETTINGS: readonly DetectorSetting[] = [
 ];
 
 export type SettingValue = number | boolean | string;
+
+const TEMPORAL_KEYS = new Set(["temporalEnabled", "temporalMu", "onsetMuScale", "onsetWindowMs"]);
+const CONSTRAINT_KEYS = new Set([
+  "constrained",
+  "candidatesPerString",
+  "searchPasses",
+  "maxRefits",
+  "restrictedSweeps",
+  "refitBudgetMs",
+  "jointSwaps",
+  "residualCandidates",
+]);
+const ANALYSIS_KEYS = new Set([
+  "relRef",
+  "marginRef",
+  "inspectionRel",
+]);
+
+/** Panel shown in the playground. Config keys stay on their original group. */
+export function settingPanel(setting: DetectorSetting): SettingPanel {
+  if (TEMPORAL_KEYS.has(setting.key)) return "temporal";
+  if (CONSTRAINT_KEYS.has(setting.key)) return "constraints";
+  if (setting.group === "feature" || ANALYSIS_KEYS.has(setting.key)) return "analysis";
+  if (setting.group === "solver") return "solver";
+  return "confidence";
+}
+
+export const SETTING_PANELS: readonly SettingPanel[] = ["solver", "constraints", "temporal", "confidence", "analysis"];
 
 export function settingValue(config: DetectorConfig, setting: DetectorSetting): SettingValue {
   const group = config[setting.group] as Record<string, SettingValue>;

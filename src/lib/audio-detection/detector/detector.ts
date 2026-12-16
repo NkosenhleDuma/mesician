@@ -74,6 +74,10 @@ export interface FrameSummary {
     noteId?: string;
   }>;
   objectiveParts?: { residual: number; lambda: number; temporal: number };
+  /** How onset evidence relaxed continuity. `global` is the broadband fallback. */
+  onsetMu?: "none" | "position" | "global";
+  /** Index is the string number. Index 0 is unused. */
+  stringEvidence?: Array<"silent" | "unresolved" | "selected">;
 }
 
 export type DetectorStatusInfo = {

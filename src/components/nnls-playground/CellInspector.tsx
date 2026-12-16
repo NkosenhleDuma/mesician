@@ -115,6 +115,12 @@ export function CellInspector() {
             <dt>Margin</dt><dd>{fmt(position?.margin)}</dd>
             <dt>Refit delta</dt><dd>{fmt(position?.refitDelta)}</dd>
             <dt>State</dt><dd>{position?.state ?? "below inspection"}</dd>
+            <dt>String evidence</dt>
+            <dd>
+              {state.selectedCell
+                ? api.displayedSummary()?.stringEvidence?.[Number(state.selectedCell.split(":")[0])] ?? "—"
+                : "—"}
+            </dd>
             <dt>Reason</dt><dd>{position?.reason ?? "—"}</dd>
             <dt>Cost margin</dt><dd>{position?.costMargin == null ? "unknown" : fmt(position.costMargin)}</dd>
             <dt>Removal fit gain</dt><dd>{position?.removalFitGain == null ? "unknown" : fmt(position.removalFitGain)}</dd>

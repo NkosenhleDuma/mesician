@@ -1,4 +1,11 @@
-import { runConstrainedDecode, type Hypothesis, type RemovalEvidence } from "./constrained-decode";
+import {
+  runConstrainedDecode,
+  type CandidateNote,
+  type CandidateRejection,
+  type Hypothesis,
+  type RemovalEvidence,
+  type SwitchComparison,
+} from "./constrained-decode";
 import type { CompactPosition, PitchHypothesis } from "@/lib/audio-detection/detector/detector";
 import type { CellKey, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
 import type { DecoderConfig } from "@/lib/audio-detection/shared/config";
@@ -29,6 +36,8 @@ export interface DecodeInput {
   previousSelection?: Array<number | null>;
   /** Ignore the wall-clock refit budget. Offline analysis sets this. */
   deterministicBudget?: boolean;
+  /** Relative KKT tolerance for restricted refits. Defaults to the solver preset. */
+  tol?: number;
 }
 
 export interface SelectedPosition {
@@ -52,7 +61,18 @@ export interface SelectedPosition {
   /** Normalised residual improvement from keeping this position. Null when unknown. */
   removalFitGain?: number | null;
   marginKnown?: boolean;
+  /**
+   * Independently refitted activations when this fret challenges the previous one.
+   * `known: false` means the incumbent was not refitted; do not treat it as zero.
+   */
+  switchEvidence?: {
+    incumbentActivation: number;
+    challengerActivation: number;
+    known: boolean;
+  };
 }
+
+export type StringEvidenceState = "silent" | "unresolved" | "selected";
 
 export interface PositionSnapshot {
   key: CellKey;
@@ -85,7 +105,10 @@ export interface DecodeResult {
   removals: RemovalEvidence[];
   searchIncomplete: boolean;
   refitCount: number;
-  candidates: Array<{ position: number; string: StringNumber; reason: string }>;
+  candidates: CandidateNote[];
+  rejections: CandidateRejection[];
+  /** Index is the string number. Index 0 is unused. */
+  stringEvidence: StringEvidenceState[];
   /** Valid until the next `decode`. */
   positionAt(p: number): PositionSnapshot;
 }
@@ -142,6 +165,21 @@ export function createDecoder(ctx: DecoderContext): {
   const positionActivations = new Float32Array(P);
   const refitActivations = new Float32Array(P);
   const blankSelection = (): Array<number | null> => [null, null, null, null, null, null, null];
+  const blankEvidence = (): StringEvidenceState[] => ["silent", "silent", "silent", "silent", "silent", "silent", "silent"];
+
+  function evidenceFor(hadCandidate: boolean[] | undefined, support: Array<number | null> | undefined, states: Array<"candidate" | "ambiguous" | undefined>, incomplete: boolean): StringEvidenceState[] {
+    const evidence = blankEvidence();
+    for (let slot = 0; slot < STRING_ORDER.length; slot++) {
+      const string = STRING_ORDER[slot];
+      const position = support?.[slot];
+      const had = hadCandidate?.[slot] ?? false;
+      const state = position == null ? undefined : states[position];
+      if (position != null && state === "candidate" && !incomplete) evidence[string] = "selected";
+      else if (had || position != null) evidence[string] = "unresolved";
+      else evidence[string] = "silent";
+    }
+    return evidence;
+  }
   const state: PositionState[] = Array.from({ length: P }, () => "rejected");
   const reason: Array<string | undefined> = Array.from({ length: P }, () => undefined);
   const wasCandidate = new Uint8Array(P);
@@ -213,6 +251,8 @@ export function createDecoder(ctx: DecoderContext): {
       searchIncomplete: false,
       refitCount: 0,
       candidates: [],
+      rejections: [],
+      stringEvidence: blankEvidence(),
       positionAt,
     };
   }
@@ -574,8 +614,16 @@ export function createDecoder(ctx: DecoderContext): {
       searchIncomplete: false,
       refitCount: refits,
       candidates: [],
+      rejections: [],
+      stringEvidence: legacyEvidence(selected),
       positionAt,
     };
+  }
+
+  function legacyEvidence(rows: SelectedPosition[]): StringEvidenceState[] {
+    const evidence = blankEvidence();
+    for (const row of rows) evidence[row.string] = row.state === "candidate" ? "selected" : "unresolved";
+    return evidence;
   }
 
   function copyActivations(source: Float32Array): Float32Array {
@@ -600,7 +648,10 @@ export function createDecoder(ctx: DecoderContext): {
       lambda: input.solve.lambda,
       normB2,
       previousSelection: input.previousSelection,
+      h: input.h,
+      observation: input.solver.observation(),
       deterministicBudget: input.deterministicBudget,
+      tol: input.tol,
     });
     refitActivations.fill(0);
     const fit = outcome.fit;
@@ -609,13 +660,14 @@ export function createDecoder(ctx: DecoderContext): {
     }
     for (const candidate of outcome.candidates) wasCandidate[candidate.position] = 1;
     const removalOf = new Map(outcome.removals.map((row) => [row.position, row]));
+    const switchOf = new Map<number, SwitchComparison>(outcome.switches.map((row) => [row.position, row]));
     const selected: SelectedPosition[] = [];
     for (let slot = 0; slot < STRING_ORDER.length; slot++) {
       const position = outcome.support[slot];
       if (position == null) continue;
       const row = meta[position];
       const removal = removalOf.get(position);
-      const known = removal?.known === true;
+      const known = cfg.alternatives ? removal?.known === true : true;
       let chosenState: "candidate" | "ambiguous" = "candidate";
       let why: string | undefined;
       if (outcome.searchIncomplete) {
@@ -657,6 +709,14 @@ export function createDecoder(ctx: DecoderContext): {
         removalFitGain: removal?.removalFitGain ?? null,
         marginKnown: known,
       };
+      const compared = switchOf.get(position);
+      if (compared) {
+        item.switchEvidence = {
+          incumbentActivation: compared.incumbentActivation ?? 0,
+          challengerActivation: compared.challengerActivation ?? 0,
+          known: compared.known && compared.incumbentActivation != null && compared.challengerActivation != null,
+        };
+      }
       if (why) item.reason = why;
       selected.push(item);
     }
@@ -734,6 +794,13 @@ export function createDecoder(ctx: DecoderContext): {
       searchIncomplete: outcome.searchIncomplete,
       refitCount: outcome.refitCount,
       candidates: outcome.candidates,
+      rejections: outcome.rejections,
+      stringEvidence: evidenceFor(
+        outcome.hadCandidate,
+        outcome.support,
+        state as Array<"candidate" | "ambiguous" | undefined>,
+        outcome.searchIncomplete,
+      ),
       positionAt,
     };
   }

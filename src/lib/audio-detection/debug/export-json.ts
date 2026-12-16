@@ -11,6 +11,9 @@ export type TraceExportManifest = {
   appVersion: string;
   exportedAt: string;
   profileId?: string;
+  guitarProfileId?: string;
+  detectorProfileId?: string;
+  detectorRevision?: number;
   dictionaryId?: string;
   dictionarySha256?: string;
   featureFingerprint: string;
@@ -38,6 +41,9 @@ export type TraceExportSource = TraceRecord | {
   K: number;
   P?: number;
   profileId?: string;
+  guitarProfileId?: string;
+  detectorProfileId?: string;
+  detectorRevision?: number;
   dictionaryId?: string;
   annotations?: unknown;
 };
@@ -128,6 +134,9 @@ export async function buildTraceExport(
     appVersion: pkg.version,
     exportedAt: opts.exportedAt,
     profileId: trace.profileId,
+    guitarProfileId: trace.guitarProfileId,
+    detectorProfileId: trace.detectorProfileId,
+    detectorRevision: trace.detectorRevision,
     dictionaryId: dict?.id ?? trace.dictionaryId,
     dictionarySha256: dict ? await sha256Bytes(new Uint8Array(dict.columns.buffer, dict.columns.byteOffset, dict.columns.byteLength)) : undefined,
     featureFingerprint: fingerprint,

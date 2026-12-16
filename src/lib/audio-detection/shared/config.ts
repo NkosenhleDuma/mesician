@@ -53,9 +53,17 @@ export const SolverConfigSchema = z.object({
   warmStart: z.boolean().default(true),
   temporalMu: z.number().min(0).max(1).default(0),
   onsetMuScale: z.number().min(0).max(1).default(0.25),
+  /** When false, `temporalMu` is kept but not applied. Omitted profiles follow `temporalMu > 0`. */
+  temporalEnabled: z.boolean().default(false),
 });
 
 export type SolverConfig = z.infer<typeof SolverConfigSchema>;
+
+/** Continuity weight actually applied. A missing flag follows a positive mu so older profiles stay on. */
+export function effectiveTemporalMu(solver: Pick<SolverConfig, "temporalMu"> & { temporalEnabled?: boolean }): number {
+  const enabled = solver.temporalEnabled ?? solver.temporalMu > 0;
+  return enabled && solver.temporalMu > 0 ? solver.temporalMu : 0;
+}
 
 export const DEFAULT_SOLVER_CONFIG: SolverConfig = {
   backend: "auto",
@@ -69,6 +77,7 @@ export const DEFAULT_SOLVER_CONFIG: SolverConfig = {
   warmStart: true,
   temporalMu: 0,
   onsetMuScale: 0.25,
+  temporalEnabled: false,
 };
 
 export const DecoderConfigSchema = z.object({
@@ -91,6 +100,7 @@ export const DecoderConfigSchema = z.object({
   alternatives: z.boolean().default(true),
   minCostMargin: z.number().min(0).max(1).default(0.01),
   minRemovalFitGain: z.number().min(0).max(1).default(0.005),
+  residualCandidates: z.number().int().min(0).max(4).default(0),
 });
 
 export type DecoderConfig = z.infer<typeof DecoderConfigSchema>;
@@ -115,6 +125,7 @@ export const DEFAULT_DECODER_CONFIG: DecoderConfig = {
   alternatives: true,
   minCostMargin: 0.01,
   minRemovalFitGain: 0.005,
+  residualCandidates: 0,
 };
 
 export const TrackerConfigSchema = z
@@ -248,6 +259,7 @@ export function stabilisedDetectorConfig(): DetectorConfig {
       warmStart: true,
       temporalMu: 0.05,
       onsetMuScale: 0.25,
+      temporalEnabled: true,
     },
     decoder: {
       constrained: true,
@@ -260,6 +272,7 @@ export function stabilisedDetectorConfig(): DetectorConfig {
       alternatives: true,
       minCostMargin: 0.01,
       minRemovalFitGain: 0.005,
+      residualCandidates: 2,
     },
     tracker: {
       perString: true,

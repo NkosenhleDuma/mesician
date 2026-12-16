@@ -12,6 +12,7 @@ import {
   parseFeatureConfig,
   parseSolverConfig,
   parseTrackerConfig,
+  effectiveTemporalMu,
 } from "./config";
 
 describe("detector config", () => {
@@ -38,6 +39,13 @@ describe("detector config", () => {
       mergeDetectorConfig(DEFAULT_DETECTOR_CONFIG, { tracker: { exitScore: 0.5 } }),
     ).toThrow();
     expect(() => parseTrackerConfig({ ...DEFAULT_TRACKER_CONFIG, exitScore: 0.9, enterScore: 0.5 })).toThrow();
+  });
+
+  it("applies continuity only when the flag and the weight are both on", () => {
+    expect(effectiveTemporalMu({ temporalMu: 0.05, temporalEnabled: false })).toBe(0);
+    expect(effectiveTemporalMu({ temporalMu: 0.05, temporalEnabled: true })).toBe(0.05);
+    expect(effectiveTemporalMu({ temporalMu: 0.05 })).toBe(0.05);
+    expect(effectiveTemporalMu({ temporalMu: 0, temporalEnabled: true })).toBe(0);
   });
 
   it("throws when fMaxHz is above 11025", () => {

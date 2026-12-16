@@ -3,20 +3,29 @@ import type { GuitarProfile } from "@/lib/audio-detection/shared/types";
 import { positionKey } from "@/lib/audio-detection/shared/tuning";
 import { duplicatePitchPairs } from "@/lib/audio-detection/calibration/duplicate-pitches";
 
+export type TemplateVariant = "attack" | "sustain";
+
 export type SimilarityRow = {
   a: string;
   b: string;
   cosine: number;
   sameMidi: boolean;
+  variantA: TemplateVariant;
+  variantB: TemplateVariant;
 };
 
-function attackColumn(dictionary: CompiledDictionary, key: string): Float32Array | null {
+function variantColumns(dictionary: CompiledDictionary, key: string): Array<{ variant: TemplateVariant; values: Float32Array }> {
   const position = dictionary.positionKeys.indexOf(key);
-  if (position < 0) return null;
-  const column = dictionary.positionColumns[position * 2] ?? -1;
-  if (column < 0) return null;
-  const start = column * dictionary.F;
-  return dictionary.columns.subarray(start, start + dictionary.F);
+  if (position < 0) return [];
+  const out: Array<{ variant: TemplateVariant; values: Float32Array }> = [];
+  const variants: TemplateVariant[] = ["attack", "sustain"];
+  for (let index = 0; index < variants.length; index++) {
+    const column = dictionary.positionColumns[position * 2 + index] ?? -1;
+    if (column < 0) continue;
+    const start = column * dictionary.F;
+    out.push({ variant: variants[index], values: dictionary.columns.subarray(start, start + dictionary.F) });
+  }
+  return out;
 }
 
 function cosine(left: Float32Array, right: Float32Array): number {
@@ -33,25 +42,49 @@ function cosine(left: Float32Array, right: Float32Array): number {
   return denom > 0 ? dot / denom : 0;
 }
 
-/** Same-MIDI pairs and stored high-similarity pairs, with the current column cosine. */
+function bestPair(
+  left: Array<{ variant: TemplateVariant; values: Float32Array }>,
+  right: Array<{ variant: TemplateVariant; values: Float32Array }>,
+): Pick<SimilarityRow, "cosine" | "variantA" | "variantB"> | null {
+  let best: Pick<SimilarityRow, "cosine" | "variantA" | "variantB"> | null = null;
+  for (const a of left) {
+    for (const b of right) {
+      const value = cosine(a.values, b.values);
+      if (!best || value > best.cosine) best = { cosine: value, variantA: a.variant, variantB: b.variant };
+    }
+  }
+  return best;
+}
+
+/** Same-MIDI pairs and stored high-similarity pairs. Cosine is the maximum over attack and sustain. */
 export function dictionarySimilarity(
   dictionary: CompiledDictionary,
   profile: Pick<GuitarProfile, "strings">,
 ): SimilarityRow[] {
   const rows = new Map<string, SimilarityRow>();
   const add = (a: string, b: string, sameMidi: boolean) => {
-    const left = attackColumn(dictionary, a);
-    const right = attackColumn(dictionary, b);
-    if (!left || !right) return;
+    const pair = bestPair(variantColumns(dictionary, a), variantColumns(dictionary, b));
+    if (!pair) return;
     const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+    const ordered = a < b;
     const existing = rows.get(key);
-    const cosineValue = cosine(left, right);
     if (existing) {
       existing.sameMidi = existing.sameMidi || sameMidi;
-      existing.cosine = cosineValue;
+      if (pair.cosine > existing.cosine) {
+        existing.cosine = pair.cosine;
+        existing.variantA = ordered ? pair.variantA : pair.variantB;
+        existing.variantB = ordered ? pair.variantB : pair.variantA;
+      }
       return;
     }
-    rows.set(key, { a, b, cosine: cosineValue, sameMidi });
+    rows.set(key, {
+      a: ordered ? a : b,
+      b: ordered ? b : a,
+      cosine: pair.cosine,
+      sameMidi,
+      variantA: ordered ? pair.variantA : pair.variantB,
+      variantB: ordered ? pair.variantB : pair.variantA,
+    });
   };
   for (const [left, right] of duplicatePitchPairs(profile)) {
     add(positionKey(left), positionKey(right), true);
