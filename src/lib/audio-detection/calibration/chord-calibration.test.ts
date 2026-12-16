@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { catalogueFor, displayFrets, optimisationShapeCount } from "@/lib/audio-detection/calibration/chord-catalogue";
+import { catalogueFor, chartWindow, displayFrets, optimisationShapeCount } from "@/lib/audio-detection/calibration/chord-catalogue";
 import { replayLabelledClips } from "@/lib/audio-detection/calibration/chord-replay";
 import { gateReport, profileSavePolicy } from "@/lib/audio-detection/calibration/chord-gates";
 import { optimiseChordRun, runDevelopmentSearch } from "@/lib/audio-detection/calibration/chord-optimise";
@@ -154,9 +154,17 @@ describe("chord catalogue", () => {
     expect(major?.silentStrings).toEqual([]);
     expect(major?.positions.some((position) => position.fret === 0)).toBe(true);
     expect(displayFrets(major!)).toEqual([0, 2, 2, 1, 0, 0]);
+    expect(chartWindow(displayFrets(major!))).toEqual({ firstFret: 1, span: 4, showNut: true });
+    const fMajor = built.exercises.find((exercise) => exercise.id === "f-major");
+    expect(chartWindow(displayFrets(fMajor!))).toEqual({ firstFret: 1, span: 4, showNut: true });
+    const barre = built.exercises.find((exercise) => exercise.id === "c-barre");
+    expect(chartWindow(displayFrets(barre!))).toEqual({ firstFret: 8, span: 4, showNut: false });
+    expect(chartWindow([0, "x", "x", "x", "x", "x"])).toEqual({ firstFret: 1, span: 4, showNut: true });
+    expect(chartWindow(["x", "x", "x", "x", 17, 12])).toEqual({ firstFret: 12, span: 6, showNut: false });
     const power = built.exercises.find((exercise) => exercise.id === "e5");
     expect(power?.silentStrings).toEqual([3, 2, 1]);
     const unison = built.exercises.find((exercise) => exercise.id === "e4-unison");
+    expect(chartWindow(displayFrets(unison!))).toEqual({ firstFret: 1, span: 5, showNut: true });
     const midis = unison?.positions.map((position) => midiAt(profile, position.string, position.fret)) ?? [];
     expect(unison?.positions).toHaveLength(2);
     expect(new Set(midis).size).toBe(1);

@@ -92,6 +92,25 @@ export function displayFrets(exercise: ChordExercise): Array<number | "x"> {
   });
 }
 
+export type ChordChartWindow = {
+  /** First fret space on the diagram. `1` when the nut is drawn. */
+  firstFret: number;
+  span: number;
+  showNut: boolean;
+};
+
+/** Crop a shape to the frets it uses. Open shapes keep the nut. */
+export function chartWindow(frets: readonly (number | "x")[]): ChordChartWindow {
+  const sounded = frets.filter((mark): mark is number => typeof mark === "number");
+  const fretted = sounded.filter((fret) => fret > 0);
+  if (fretted.length === 0) return { firstFret: 1, span: 4, showNut: true };
+  const min = Math.min(...fretted);
+  const max = Math.max(...fretted);
+  const hasOpen = sounded.some((fret) => fret === 0);
+  if (hasOpen || min <= 1) return { firstFret: 1, span: Math.max(4, max), showNut: true };
+  return { firstFret: min, span: Math.max(4, max - min + 1), showNut: false };
+}
+
 function limitsOf(strings: readonly ProfileString[]): Map<StringNumber, number> {
   const limits = new Map<StringNumber, number>();
   for (const row of strings) limits.set(row.string, row.maxFret);

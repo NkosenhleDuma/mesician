@@ -10,6 +10,8 @@ import { SEARCH_BUDGETS, SEARCH_REGISTRY_VERSION, searchKey, settingsDiff, type 
 import {
   assessTake,
   canEnterPhase,
+  confirmedTake,
+  exercisesForPhase,
   labelForTake,
   pendingExercises,
   phaseComplete,
@@ -42,7 +44,11 @@ import type {
 } from "@/lib/audio-detection/profiles/schema";
 import type { DetectorConfig } from "@/lib/audio-detection/shared/config";
 import { featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
+import type { MeterReading } from "@/lib/audio-detection/capture/pcm-stream-capture";
 import type { NnlsWorkerClient } from "@/lib/audio-detection/worker/nnls-worker-client";
+import { ChordChart } from "./ChordChart";
+import { LevelMeter } from "./LevelMeter";
+import { TakeWaveform } from "./TakeWaveform";
 import { ghostButtonClass, primaryButtonClass } from "./ui";
 
 const PHASES: ChordPhase[] = ["catalogue", "pass1", "pass2", "heldout", "review", "search", "results"];
@@ -52,6 +58,8 @@ export function ChordCalibrateFlow({
   repo,
   client,
   audioRunning,
+  meter,
+  gain,
   onStartAudio,
   onExit,
 }: {
@@ -59,6 +67,8 @@ export function ChordCalibrateFlow({
   repo: ProfileRepository;
   client: NnlsWorkerClient | null;
   audioRunning: boolean;
+  meter: MeterReading | null;
+  gain: number;
   onStartAudio: () => void;
   onExit: () => void;
 }) {
@@ -76,9 +86,18 @@ export function ChordCalibrateFlow({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [recordedMs, setRecordedMs] = useState(0);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [pending, setPending] = useState<{ pcm: Int16Array; flags: string[]; auto: "confirmed" | "rejected"; onsetSample: number; stableStartMs: number; stableEndMs: number } | null>(null);
   const [comparison, setComparison] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!recording) return;
+    const started = performance.now();
+    setRecordedMs(0);
+    const id = window.setInterval(() => setRecordedMs(performance.now() - started), 100);
+    return () => window.clearInterval(id);
+  }, [recording]);
 
   useEffect(() => {
     let alive = true;
@@ -169,13 +188,14 @@ export function ChordCalibrateFlow({
       const pcm = toAnalysisPcm(result.pcm, result.sampleRate);
       const attacks = current?.attacksExpected ?? 1;
       const assessment = assessTake(pcm, 22050, attacks);
+      const captured = pcm.length > 0;
       setPending({
         pcm,
         flags: assessment.flags,
-        auto: assessment.quality,
+        auto: captured ? assessment.quality : "rejected",
         onsetSample: assessment.onsetSample,
-        stableStartMs: (assessment.stableStartSample / 22050) * 1000,
-        stableEndMs: (assessment.stableEndSample / 22050) * 1000,
+        stableStartMs: captured ? Math.round((assessment.stableStartSample / 22050) * 1000) : 0,
+        stableEndMs: captured ? Math.round((assessment.stableEndSample / 22050) * 1000) : 0,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -622,38 +642,85 @@ export function ChordCalibrateFlow({
 
       {dataset && current ? (
         <section className="space-y-3 rounded-lg border border-zinc-800 p-3">
-          <p className="text-sm text-zinc-300">
-            {queue.length} remaining · {current.name} · {current.direction} strum · {current.attacksExpected === 2 ? "play it twice" : "one attack, then hold"}
-          </p>
-          <FretCells exercise={current} />
-          {audioRunning ? (
-            recording ? (
-              <button type="button" className={primaryButtonClass} onClick={() => void finishRecording()}>
-                Stop and keep
-              </button>
-            ) : (
-              <button type="button" className={primaryButtonClass} disabled={!client} onClick={beginRecording}>
-                Record
-              </button>
-            )
-          ) : (
-            <button type="button" className={primaryButtonClass} onClick={onStartAudio}>
-              Start audio
-            </button>
-          )}
-          {pending ? (
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+            <ChordChart frets={displayFrets(current)} label={current.name} />
+            <div className="min-w-0 flex-1 space-y-3">
+              <p className="text-sm text-zinc-300">
+                {queue.length} remaining · {current.name} · {current.direction} strum · {current.attacksExpected === 2 ? "play it twice" : "one attack, then hold"}
+              </p>
+              {phase === "pass1" || phase === "pass2" || phase === "heldout" ? (
+                <PassShapes exercises={exercisesForPhase(dataset.exercises, phase)} takes={takes} pass={currentPass} currentId={current.id} />
+              ) : null}
+              {audioRunning ? <LevelMeter meter={meter} gain={gain} /> : null}
+              {recording ? <p className="text-sm text-amber-200">Recording · {(recordedMs / 1000).toFixed(1)} s</p> : null}
+              {audioRunning ? (
+                recording ? (
+                  <button type="button" className={primaryButtonClass} onClick={() => void finishRecording()}>
+                    Stop and keep
+                  </button>
+                ) : (
+                  <button type="button" className={primaryButtonClass} disabled={!client} onClick={beginRecording}>
+                    Record
+                  </button>
+                )
+              ) : (
+                <button type="button" className={primaryButtonClass} onClick={onStartAudio}>
+                  Start audio
+                </button>
+              )}
+            </div>
+          </div>
+          {pending && pending.pcm.length === 0 ? (
+            <div className="space-y-2">
+              <p className="text-sm text-amber-200">Nothing was captured. Record again.</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className={primaryButtonClass} disabled>
+                  Accept
+                </button>
+                <button type="button" className={ghostButtonClass} onClick={() => setPending(null)}>
+                  Discard
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {pending && pending.pcm.length > 0 ? (
             <div className="space-y-2 text-sm text-zinc-200">
+              <TakeWaveform pcm={pending.pcm} onsetSample={pending.onsetSample} stableStartMs={pending.stableStartMs} stableEndMs={pending.stableEndMs} />
               <p>
                 Checks: {pending.auto}
                 {pending.flags.length > 0 ? ` (${pending.flags.join(", ")})` : ""}
               </p>
               <label className="block">
                 Stable start ms
-                <input className="ml-2 rounded bg-zinc-900 px-2 py-1" type="number" value={pending.stableStartMs} onChange={(event) => setPending({ ...pending, stableStartMs: Number(event.target.value) })} />
+                <input
+                  className="ml-2 rounded bg-zinc-900 px-2 py-1"
+                  type="number"
+                  value={pending.stableStartMs}
+                  onChange={(event) => {
+                    const next = keepWholeMs(event.target.value, pending.stableStartMs);
+                    if (next === pending.stableStartMs) {
+                      event.currentTarget.value = String(pending.stableStartMs);
+                      return;
+                    }
+                    setPending({ ...pending, stableStartMs: next });
+                  }}
+                />
               </label>
               <label className="block">
                 Stable end ms
-                <input className="ml-2 rounded bg-zinc-900 px-2 py-1" type="number" value={pending.stableEndMs} onChange={(event) => setPending({ ...pending, stableEndMs: Number(event.target.value) })} />
+                <input
+                  className="ml-2 rounded bg-zinc-900 px-2 py-1"
+                  type="number"
+                  value={pending.stableEndMs}
+                  onChange={(event) => {
+                    const next = keepWholeMs(event.target.value, pending.stableEndMs);
+                    if (next === pending.stableEndMs) {
+                      event.currentTarget.value = String(pending.stableEndMs);
+                      return;
+                    }
+                    setPending({ ...pending, stableEndMs: next });
+                  }}
+                />
               </label>
               <div className="flex flex-wrap gap-2">
                 <button type="button" className={primaryButtonClass} disabled={pending.auto === "rejected"} onClick={() => void savePending("accept")}>
@@ -799,6 +866,42 @@ export function ChordCalibrateFlow({
         </section>
       ) : null}
     </div>
+  );
+}
+
+function keepWholeMs(raw: string, current: number): number {
+  if (raw.trim() === "") return current;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return current;
+  return Math.max(0, Math.round(value));
+}
+
+function PassShapes({
+  exercises,
+  takes,
+  pass,
+  currentId,
+}: {
+  exercises: ChordExercise[];
+  takes: ChordTakeRecord[];
+  pass: 1 | 2 | null;
+  currentId: string;
+}) {
+  return (
+    <ul className="flex flex-wrap gap-1.5">
+      {exercises.map((exercise) => {
+        const recorded = Boolean(confirmedTake(takes, exercise.id, pass));
+        const active = exercise.id === currentId;
+        return (
+          <li
+            key={exercise.id}
+            className={`rounded px-2 py-1 text-xs ${active ? "bg-white text-zinc-950" : recorded ? "bg-emerald-900 text-emerald-100" : "bg-zinc-800 text-zinc-300"}`}
+          >
+            {recorded ? "✓" : active ? "●" : "○"} {exercise.name}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

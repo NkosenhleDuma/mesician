@@ -245,6 +245,8 @@ export function CalibrateWizard({
         repo={repo}
         client={session.client}
         audioRunning={session.state === "running"}
+        meter={session.meter}
+        gain={session.state === "running" ? session.inputGain : profile.inputGain}
         onStartAudio={startFromProfile}
         onExit={() => router.push(`/dev/detector/nnls/calibrate?profile=${profile.id}`)}
       />

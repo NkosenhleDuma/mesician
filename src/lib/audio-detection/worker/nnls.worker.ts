@@ -568,6 +568,7 @@ function drain(): void {
   const sinks = liveEngine ? liveSinks() : null;
   for (const chunk of batch) {
     try {
+      if (recording && chunk.data) appendRecording(chunk.data);
       if (chunk.data && (liveEngine || active)) {
         lastAllocs = chunk.allocs;
         const endFrame = chunk.ctxFrameAtStart + chunk.data.length;
@@ -579,7 +580,6 @@ function drain(): void {
           ctxFrameAtStart: chunk.ctxFrameAtStart,
           gap: chunk.gap,
         };
-        if (recording && chunk.data) appendRecording(chunk.data);
         if (liveEngine && sinks) {
           liveEngine.pushChunk(pcm, sinks);
         } else if (active) {
