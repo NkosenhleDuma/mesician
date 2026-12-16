@@ -28,7 +28,7 @@ import { ProfileManager } from "./ProfileManager";
 import { ProfileSetupForm } from "./ProfileSetupForm";
 import { useAudioSession } from "./useAudioSession";
 import { useCalibrationLoop } from "./useCalibrationLoop";
-import { dangerButtonClass, ghostButtonClass } from "./ui";
+import { dangerButtonClass, ghostButtonClass, primaryButtonClass } from "./ui";
 
 export function CalibrateWizard({
   profileId,
@@ -49,6 +49,7 @@ export function CalibrateWizard({
   const [profile, setProfile] = useState<ProfileRecord | null>(null);
   const [state, dispatch] = useReducer(wizardReducer, undefined, initialWizardState);
   const [sound, setSound] = useState(true);
+  const [overrideCell, setOverrideCell] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: "quota" | "device" | "error"; message: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -61,6 +62,12 @@ export function CalibrateWizard({
   useEffect(() => {
     setSound(readChimeEnabled());
   }, []);
+
+  const currentCellKey = state.current?.key;
+  useEffect(() => {
+    if (!currentCellKey) return;
+    setOverrideCell((prev) => (prev && prev !== currentCellKey ? null : prev));
+  }, [currentCellKey]);
 
   useEffect(() => {
     if (!profileId) return;
@@ -128,6 +135,8 @@ export function CalibrateWizard({
     feature: DEFAULT_FEATURE_CONFIG,
     audioCtx: session.audioContext,
     sound,
+    audioRunning: session.state === "running",
+    overrideCell,
     onQuota: () => setBanner({ kind: "quota", message: "Storage is full. Delete stored audio to keep going." }),
     onError: (message) => setBanner({ kind: "error", message }),
     onProfile: setProfile,
@@ -323,7 +332,26 @@ export function CalibrateWizard({
           onBack={() => dispatch({ type: "BACK_TO_GRID" })}
           onProfile={setProfile}
         />
-        {banner ? <Banner banner={banner} profile={profile} repo={repo} sessionStart={startFromProfile} dispatch={dispatch} onClear={() => setBanner(null)} /> : null}
+        {banner ? (
+          <Banner
+            banner={banner}
+            profile={profile}
+            repo={repo}
+            sessionStart={() => {
+              void session
+                .start({
+                  deviceId: profile.input.deviceId,
+                  channel: profile.input.channel,
+                  inputGain: profile.inputGain,
+                })
+                .then((ok) => {
+                  if (ok) setBanner(null);
+                });
+            }}
+            dispatch={dispatch}
+            onClear={() => setBanner(null)}
+          />
+        ) : null}
       </div>
     );
   }
@@ -347,18 +375,37 @@ export function CalibrateWizard({
             slotsDone={counts.slotsDone}
             slotsTotal={counts.slotsTotal}
             activeMs={state.activeMs}
+            audioRunning={session.state === "running"}
           />
+          {session.state !== "running" ? (
+            <button
+              type="button"
+              className={primaryButtonClass}
+              disabled={session.state === "opening"}
+              onClick={startFromProfile}
+            >
+              {session.state === "opening" ? "Starting audio…" : "Start audio"}
+            </button>
+          ) : null}
           <CaptureControls
             paused={state.phase === "paused"}
             canRetake={Boolean(state.last?.pluckId)}
             canAcceptFlag={state.last?.verdict === "flag"}
+            canKeepRejected={state.last?.verdict === "reject"}
             highlightSkip={state.rejectStreak >= 3}
+            override={overrideCell === slot?.key && Boolean(slot)}
             sound={sound}
             onPause={loop.pause}
             onResume={loop.resume}
             onRetake={() => void loop.retake()}
             onSkip={() => void loop.skip()}
             onAcceptFlag={() => void loop.acceptFlagged()}
+            onKeepRejected={() => void loop.keepRejected()}
+            onToggleOverride={() => {
+              const key = slot?.key;
+              if (!key) return;
+              setOverrideCell((prev) => (prev === key ? null : key));
+            }}
             onToggleSound={() => {
               const next = !sound;
               setSound(next);
@@ -415,7 +462,7 @@ export function CalibrateWizard({
             {inspect.plucks.map((pluck) => (
               <li key={pluck.id} className="flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  {pluck.intensity} · {pluck.accepted ? "accepted" : pluck.flagged ? "flagged" : "stored"} · peak{" "}
+                  {pluck.intensity} · {pluckStatus(pluck)} · peak{" "}
                   {pluck.quality.peak.toFixed(2)} · SNR {pluck.quality.snrDb.toFixed(1)} dB ·{" "}
                   {pluck.quality.sustainMs.toFixed(0)} ms
                   {pluck.quality.centsErr !== null ? ` · ${pluck.quality.centsErr.toFixed(0)} cents` : ""}
@@ -466,6 +513,13 @@ function FixtureGrid({
   );
 }
 
+function pluckStatus(pluck: PluckRecord): string {
+  if (pluck.accepted && pluck.flagged) return "accepted (override)";
+  if (pluck.accepted) return "accepted";
+  if (pluck.flagged) return "flagged";
+  return "stored";
+}
+
 function Banner({
   banner,
   profile,
@@ -505,9 +559,14 @@ function Banner({
           </button>
         ) : null}
         {banner.kind === "error" ? (
-          <button type="button" className={ghostButtonClass} onClick={onClear}>
-            Dismiss
-          </button>
+          <>
+            <button type="button" className={ghostButtonClass} onClick={sessionStart}>
+              Reconnect
+            </button>
+            <button type="button" className={ghostButtonClass} onClick={onClear}>
+              Dismiss
+            </button>
+          </>
         ) : null}
       </div>
     </div>

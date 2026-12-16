@@ -38,6 +38,7 @@ export function CapturePrompt({
   slotsDone,
   slotsTotal,
   activeMs,
+  audioRunning = true,
 }: {
   slot?: Slot;
   noteLabel: string;
@@ -47,16 +48,21 @@ export function CapturePrompt({
   slotsDone: number;
   slotsTotal: number;
   activeMs: number;
+  audioRunning?: boolean;
 }) {
   const [string, fret] = slot ? slot.key.split(":") : ["–", "–"];
   const intensity = slot ? slot.intensity.toUpperCase() : "—";
   let status = "Listening";
-  if (phase === "paused") status = "Paused";
-  else if (phase === "feedback" && last?.verdict === "accept") status = "✓ Accepted";
-  else if (phase === "feedback" && last?.verdict === "reject") status = `✗ ${reasonTexts(last.reasons)}`;
-  else if (last?.verdict === "flag" && (phase === "listening" || phase === "arming")) {
+  if (phase === "feedback" && last?.verdict === "accept" && last.reasons.length > 0) {
+    status = `✓ Accepted (override) — ${reasonTexts(last.reasons)}`;
+  } else if (phase === "feedback" && last?.verdict === "accept") status = "✓ Accepted";
+  else if (last?.verdict === "reject" && phase !== "paused") {
+    status = `✗ ${reasonTexts(last.reasons)}. Pluck again, or keep this take.`;
+  } else if (last?.verdict === "flag" && (phase === "listening" || phase === "arming")) {
     status = `Flagged — ${reasonTexts(last.reasons)}. Pluck again, or accept it.`;
-  } else if (phase === "feedback") status = "Checking";
+  } else if (!audioRunning) status = "Start audio to capture this cell.";
+  else if (phase === "paused") status = "Paused";
+  else if (phase === "feedback") status = "Checking";
   const gauge =
     last?.gauge &&
     slot &&

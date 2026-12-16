@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import { cellCoverage } from "@/lib/audio-detection/profiles/status";
 import { StorageError } from "@/lib/audio-detection/profiles/db";
 import type { ProfileRepository } from "@/lib/audio-detection/profiles/repository";
-import type { AudioRecord, PluckRecord, ProfileRecord } from "@/lib/audio-detection/profiles/schema";
+import type { AudioRecord, PluckRecord, PluckVerdict, ProfileRecord } from "@/lib/audio-detection/profiles/schema";
 import type { CalibrationConfig, FeatureConfig } from "@/lib/audio-detection/shared/config";
 import { featureBinRange } from "@/lib/audio-detection/shared/fingerprint";
 import { midiAt, parsePositionKey } from "@/lib/audio-detection/shared/tuning";
@@ -25,6 +25,10 @@ type LoopArgs = {
   feature: FeatureConfig;
   audioCtx: AudioContext | null;
   sound: boolean;
+  /** True only while the microphone capture is attached to the worker. */
+  audioRunning: boolean;
+  /** Cell key whose plucks are stored even when the quality check rejects them. */
+  overrideCell: string | null;
   onQuota: () => void;
   onError: (message: string) => void;
   onProfile: (profile: ProfileRecord) => void;
@@ -50,11 +54,19 @@ function gaugeOf(result: CalibrationPluckResult): { sustainMs: number; sustainRm
   };
 }
 
+/** How a measured pluck is stored. Override keeps a failed take and remembers why. */
+export function storedPluck(verdict: PluckVerdict, override: boolean): { save: boolean; accepted: boolean; flagged: boolean } {
+  if (verdict === "accept") return { save: true, accepted: true, flagged: false };
+  if (override) return { save: true, accepted: true, flagged: true };
+  if (verdict === "flag") return { save: true, accepted: false, flagged: true };
+  return { save: false, accepted: false, flagged: false };
+}
+
 function recordsFor(
   profile: ProfileRecord,
   result: CalibrationPluckResult,
   feature: FeatureConfig,
-  accepted: boolean,
+  stored: { accepted: boolean; flagged: boolean },
 ): { pluck: PluckRecord; audio?: AudioRecord } {
   const id = crypto.randomUUID();
   const audioId = profile.storeAudio ? crypto.randomUUID() : undefined;
@@ -64,9 +76,9 @@ function recordsFor(
     string: result.position.string,
     fret: result.position.fret,
     intensity: result.intensity,
-    accepted,
-    flagged: !accepted,
-    flagReasons: accepted ? [] : result.reasons,
+    accepted: stored.accepted,
+    flagged: stored.flagged,
+    flagReasons: stored.flagged ? result.reasons : [],
     quality: result.quality,
     F: featureBinRange(feature).F,
     featureFingerprint: result.featureFingerprint,
@@ -99,6 +111,7 @@ export function useCalibrationLoop(args: LoopArgs): {
   retake: () => Promise<void>;
   skip: () => Promise<void>;
   acceptFlagged: () => Promise<void>;
+  keepRejected: () => Promise<void>;
 } {
   const argsRef = useRef(args);
   argsRef.current = args;
@@ -109,6 +122,7 @@ export function useCalibrationLoop(args: LoopArgs): {
   const cancelDelay = useRef<(() => void) | null>(null);
   const clientRef = useRef(args.client);
   clientRef.current = args.client;
+  const lastRejected = useRef<{ result: CalibrationPluckResult; slot: Slot } | null>(null);
   const captureRef = useRef<(token: number, slot: Slot) => Promise<void>>(async () => undefined);
   captureRef.current = capture;
   const client = args.client;
@@ -117,6 +131,7 @@ export function useCalibrationLoop(args: LoopArgs): {
   const phase = args.state.phase;
   const slotKey = args.state.current?.key;
   const slotIntensity = args.state.current?.intensity;
+  const audioRunning = args.audioRunning;
 
   useScreenWakeLock(args.state.step === "grid" && args.state.phase !== "paused");
 
@@ -151,7 +166,7 @@ export function useCalibrationLoop(args: LoopArgs): {
   }, [args.state.step, args.state.phase, args.client]);
 
   useEffect(() => {
-    if (!client || step !== "grid" || phase !== "arming" || !slotKey || !slotIntensity || !profile) return;
+    if (!audioRunning || !client || step !== "grid" || phase !== "arming" || !slotKey || !slotIntensity || !profile) return;
     const slot = { key: slotKey, intensity: slotIntensity };
     const slotId = `${slot.key}:${slot.intensity}`;
     if (running.current && runningSlot.current === slotId) return;
@@ -186,7 +201,7 @@ export function useCalibrationLoop(args: LoopArgs): {
         /* The worker was not ready. */
       }
     };
-  }, [client, profile, step, phase, slotKey, slotIntensity]);
+  }, [audioRunning, client, profile, step, phase, slotKey, slotIntensity]);
 
   async function wait(ms: number, token: number): Promise<boolean> {
     if (ms <= 0) return token === tokenRef.current;
@@ -262,7 +277,10 @@ export function useCalibrationLoop(args: LoopArgs): {
       }
       if (token !== tokenRef.current) return;
 
-      if (result.verdict === "reject") {
+      const override = argsRef.current.overrideCell === slot.key;
+      const decision = storedPluck(result.verdict, override);
+      if (!decision.save) {
+        lastRejected.current = { result, slot };
         chime("reject", argsRef.current.audioCtx, argsRef.current.sound);
         dispatch({
           type: "PLUCK_RESULT",
@@ -277,17 +295,18 @@ export function useCalibrationLoop(args: LoopArgs): {
       }
 
       try {
-        const saved = recordsFor(currentProfile, result, feature, result.verdict === "accept");
+        const saved = recordsFor(currentProfile, result, feature, decision);
         await argsRef.current.repo.savePluck(saved.pluck, saved.audio);
         const skipped = currentProfile.skippedCells.includes(slot.key);
         const coverage = await patchedCoverage(result.position.string, result.position.fret, skipped);
         if (token !== tokenRef.current) return;
-        if (result.verdict === "accept") {
+        lastRejected.current = null;
+        if (decision.accepted) {
           chime("accept", argsRef.current.audioCtx, argsRef.current.sound);
           dispatch({
             type: "PLUCK_RESULT",
             verdict: "accept",
-            reasons: result.reasons,
+            reasons: decision.flagged ? result.reasons : [],
             pluckId: saved.pluck.id,
             coverage,
             gauge: gaugeOf(result),
@@ -385,5 +404,45 @@ export function useCalibrationLoop(args: LoopArgs): {
       dispatch({ type: "ACCEPT_FLAGGED", coverage });
     });
 
-  return { pause, resume, retake, skip, acceptFlagged };
+  const keepRejected = () =>
+    withQuota(async () => {
+      const pending = lastRejected.current;
+      const { profile, feature, state, repo, dispatch } = argsRef.current;
+      if (!pending || !profile || state.last?.verdict !== "reject") return;
+      tokenRef.current += 1;
+      running.current = false;
+      runningSlot.current = "";
+      handoff.current = false;
+      cancelDelay.current?.();
+      try {
+        argsRef.current.client?.cancelCalibration();
+      } catch {
+        /* Not armed. */
+      }
+      try {
+        const saved = recordsFor(profile, pending.result, feature, { accepted: true, flagged: true });
+        await repo.savePluck(saved.pluck, saved.audio);
+        const skipped = profile.skippedCells.includes(pending.slot.key);
+        const coverage = await patchedCoverage(pending.result.position.string, pending.result.position.fret, skipped);
+        lastRejected.current = null;
+        chime("accept", argsRef.current.audioCtx, argsRef.current.sound);
+        dispatch({
+          type: "PLUCK_RESULT",
+          verdict: "accept",
+          reasons: pending.result.reasons,
+          pluckId: saved.pluck.id,
+          coverage,
+          gauge: gaugeOf(pending.result),
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+        const token = tokenRef.current;
+        const stay = await wait(FEEDBACK_MS.accept, token);
+        if (stay) argsRef.current.dispatch({ type: "FEEDBACK_DONE" });
+      } catch (err) {
+        dispatch({ type: "PAUSE" });
+        throw err;
+      }
+    });
+
+  return { pause, resume, retake, skip, acceptFlagged, keepRejected };
 }

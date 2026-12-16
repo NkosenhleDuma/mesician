@@ -149,11 +149,26 @@ function advance(state: WizardState, coverage: Map<CellKey, CellCoverage>): Wiza
   };
 }
 
-function slotCapturable(state: WizardState, slot: Slot): boolean {
-  const cell = state.coverage.get(slot.key);
-  if (!cell || cell.state === "skipped") return false;
-  const slotState = cell.slots[slot.intensity];
-  return slotState === "none" || slotState === "flagged-pending";
+function intensityFor(state: WizardState, key: CellKey): Intensity {
+  const cell = state.coverage.get(key);
+  const open = cell
+    ? state.intensities.find((intensity) => cell.slots[intensity] === "none" || cell.slots[intensity] === "flagged-pending")
+    : undefined;
+  return open ?? state.intensities[0] ?? "soft";
+}
+
+/** A cell to show when leaving the summary. Prefers the cell the player was on. */
+function slotForGrid(state: WizardState): Slot | undefined {
+  const current = state.current;
+  const currentCell = current ? state.coverage.get(current.key) : undefined;
+  if (current && currentCell && currentCell.state !== "skipped") return current;
+  for (const key of state.order) {
+    const cell = state.coverage.get(key);
+    if (cell && cell.state !== "skipped") return { key, intensity: intensityFor(state, key) };
+  }
+  const first = state.order[0];
+  if (!first) return undefined;
+  return { key: first, intensity: intensityFor(state, first) };
 }
 
 export function wizardReducer(state: WizardState, event: WizardEvent): WizardState {
@@ -268,7 +283,11 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
         return { ...state, current: next, phase: "arming", startedAtMs: state.startedAtMs ?? Date.now() };
       }
       const cell = state.coverage.get(state.current.key);
-      if (cell?.slots[state.current.intensity] === "accepted") return advance(state, state.coverage);
+      if (cell?.slots[state.current.intensity] === "accepted") {
+        const next = nextOpenSlot(state.order, state.intensities, state.coverage, state.current);
+        if (!next) return { ...state, phase: "arming" };
+        return advance(state, state.coverage);
+      }
       return { ...state, phase: "arming" };
     }
     case "TICK":
@@ -282,10 +301,7 @@ export function wizardReducer(state: WizardState, event: WizardEvent): WizardSta
     case "GO_SUMMARY":
       return { ...state, step: "summary", phase: "idle" };
     case "BACK_TO_GRID": {
-      const current =
-        state.current && slotCapturable(state, state.current)
-          ? state.current
-          : nextOpenSlot(state.order, state.intensities, state.coverage, state.current);
+      const current = slotForGrid(state);
       if (!current) return { ...state, step: "summary", phase: "idle", current: undefined };
       return {
         ...state,

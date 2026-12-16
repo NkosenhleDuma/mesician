@@ -163,6 +163,8 @@ export class NnlsWorkerClient {
   private worker: Worker | null = null;
   private initPromise: Promise<{ backend: string; simd: boolean }> | null = null;
   private readyResult: { backend: string; simd: boolean } | null = null;
+  /** Config last applied to the live worker. A later `init` with another object updates it. */
+  private readyConfig: DetectorConfig | null = null;
   private settleInit: ((err: Error) => void) | null = null;
   private requestSeq = 0;
   private offline: OfflineJob | null = null;
@@ -379,16 +381,41 @@ export class NnlsWorkerClient {
       this.chordJob = null;
       job.reject(new Error(message));
     }
+    this.dropWorker();
     this.emit({ type: "error", stage: "worker", message });
   };
+
+  /** Forget the live worker so the next `init` can spawn a replacement. */
+  private dropWorker(): void {
+    const worker = this.worker;
+    this.worker = null;
+    this.readyResult = null;
+    this.readyConfig = null;
+    this.initPromise = null;
+    if (!worker) return;
+    worker.removeEventListener("message", this.onWorkerMessage);
+    worker.removeEventListener("error", this.onWorkerError);
+    worker.terminate();
+  }
+
+  private finishInit(
+    opts: { config: DetectorConfig },
+    result: { backend: string; simd: boolean },
+  ): { backend: string; simd: boolean } {
+    if (this.readyConfig !== opts.config && this.worker && this.readyResult) {
+      this.setConfig(opts.config);
+      this.readyConfig = opts.config;
+    }
+    return result;
+  }
 
   init(opts: {
     config: DetectorConfig;
     wasmBaseUrl?: string;
     timeoutMs?: number;
   }): Promise<{ backend: string; simd: boolean }> {
-    if (this.worker && this.readyResult) return Promise.resolve(this.readyResult);
-    if (this.initPromise) return this.initPromise;
+    if (this.worker && this.readyResult) return Promise.resolve(this.finishInit(opts, this.readyResult));
+    if (this.initPromise) return this.initPromise.then((result) => this.finishInit(opts, result));
     const pending = this.beginInit(opts);
     this.initPromise = pending;
     void pending.then(
@@ -856,10 +883,7 @@ export class NnlsWorkerClient {
       this.chordJob.reject(new Error("NNLS worker disposed"));
       this.chordJob = null;
     }
-    this.worker?.terminate();
-    this.worker = null;
-    this.readyResult = null;
-    this.initPromise = null;
+    this.dropWorker();
   }
 
   private beginInit(opts: {
@@ -894,13 +918,17 @@ export class NnlsWorkerClient {
         this.initPromise = null;
         if (err) {
           worker.terminate();
-          if (this.worker === worker) this.worker = null;
+          if (this.worker === worker) {
+            this.worker = null;
+            this.readyConfig = null;
+          }
           this.readyResult = null;
           reject(err);
           return;
         }
         this.worker = worker;
         this.readyResult = result ?? { backend: "none", simd: false };
+        this.readyConfig = opts.config;
         worker.addEventListener("message", this.onWorkerMessage);
         worker.addEventListener("error", this.onWorkerError);
         resolve(this.readyResult);

@@ -69,6 +69,7 @@ export function useAudioSession(): {
   const liveRef = useRef<{ stream: MediaStream; ctx: AudioContext } | null>(null);
 
   const clientRef = useRef<NnlsWorkerClient | null>(null);
+  const clientWaiters = useRef<Array<(client: NnlsWorkerClient) => void>>([]);
   const captureRef = useRef<PcmStreamCapture | null>(null);
   const openedRef = useRef<Awaited<ReturnType<typeof openAudioInput>> | null>(null);
   const aliveRef = useRef(true);
@@ -110,6 +111,11 @@ export function useAudioSession(): {
     const worker = new NnlsWorkerClient();
     clientRef.current = worker;
     setClient(worker);
+    const waiters = clientWaiters.current.splice(0);
+    for (const waiter of waiters) waiter(worker);
+    void worker.init({ config: DEFAULT_DETECTOR_CONFIG }).catch(() => {
+      /* start() and dictionary build call init() again and surface that error. */
+    });
     const refresh = () => {
       void listAudioInputs().then((list) => {
         if (aliveRef.current) setInputs(list);
@@ -125,6 +131,20 @@ export function useAudioSession(): {
       clientRef.current = null;
     };
   }, [release]);
+
+  const currentClient = useCallback((): Promise<NnlsWorkerClient> => {
+    const existing = clientRef.current;
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error("NNLS worker is not ready"));
+      }, 5000);
+      clientWaiters.current.push((client) => {
+        window.clearTimeout(timer);
+        resolve(client);
+      });
+    });
+  }, []);
 
   const stop = useCallback(() => {
     void release();
@@ -160,9 +180,16 @@ export function useAudioSession(): {
           return false;
         }
         await PcmStreamCapture.ensureModule(opened.ctx);
-        const worker = clientRef.current;
-        if (!worker) throw new Error("NNLS worker is not ready");
+        let worker = clientRef.current ?? (await currentClient());
+        if (!aliveRef.current) {
+          await opened.close();
+          return false;
+        }
         await worker.init({ config: opts.config ?? DEFAULT_DETECTOR_CONFIG });
+        if (clientRef.current && clientRef.current !== worker) {
+          worker = clientRef.current;
+          await worker.init({ config: opts.config ?? DEFAULT_DETECTOR_CONFIG });
+        }
         if (!aliveRef.current) {
           await opened.close();
           return false;
@@ -236,7 +263,7 @@ export function useAudioSession(): {
         startLock.current = false;
       }
     },
-    [release],
+    [currentClient, release],
   );
 
   const setChannel = useCallback((next: ChannelSelect) => {

@@ -242,6 +242,98 @@ describe("wizardReducer", () => {
     expect(resumed.phase).toBe("arming");
   });
 
+  it("stays on a finished cell when resume has nowhere else to go", () => {
+    const done = coverageOf([
+      cell(6, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+      cell(6, 1, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+      cell(5, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+    ]);
+    const paused = wizardReducer(gridState(done, { key: "6:1", intensity: "hard" }), { type: "PAUSE" });
+    const resumed = wizardReducer(paused, { type: "RESUME" });
+    expect(resumed.step).toBe("grid");
+    expect(resumed.phase).toBe("arming");
+    expect(resumed.current).toEqual({ key: "6:1", intensity: "hard" });
+  });
+
+  it("returns from the summary to the current cell even when that cell is complete", () => {
+    const done = coverageOf([
+      cell(6, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+      cell(6, 1, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+      cell(5, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+    ]);
+    const summary = wizardReducer(gridState(done, { key: "5:0", intensity: "normal" }), { type: "GO_SUMMARY" });
+    const grid = wizardReducer(summary, { type: "BACK_TO_GRID" });
+    expect(grid.step).toBe("grid");
+    expect(grid.phase).toBe("arming");
+    expect(grid.current).toEqual({ key: "5:0", intensity: "normal" });
+  });
+
+  it("returns to the grid when every cell is flagged", () => {
+    const flagged = coverageOf([
+      cell(6, 0, { soft: "flagged-pending", normal: "flagged-pending", hard: "flagged-pending" }, "flagged"),
+      cell(6, 1, { soft: "flagged-pending", normal: "flagged-pending", hard: "flagged-pending" }, "flagged"),
+      cell(5, 0, { soft: "flagged-pending", normal: "flagged-pending", hard: "flagged-pending" }, "flagged"),
+    ]);
+    const grid = wizardReducer(
+      { ...gridState(flagged), step: "summary", phase: "idle", current: undefined },
+      { type: "BACK_TO_GRID" },
+    );
+    expect(grid.step).toBe("grid");
+    expect(grid.phase).toBe("arming");
+    expect(grid.current).toEqual({ key: "6:0", intensity: "soft" });
+  });
+
+  it("returns to the first cell when the summary has no current slot", () => {
+    const done = coverageOf([
+      cell(6, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+      cell(6, 1, { soft: "flagged-pending", normal: "accepted", hard: "accepted" }, "flagged"),
+      cell(5, 0, { soft: "accepted", normal: "accepted", hard: "accepted" }, "complete"),
+    ]);
+    const grid = wizardReducer(
+      { ...gridState(done), step: "summary", phase: "idle", current: undefined },
+      { type: "BACK_TO_GRID" },
+    );
+    expect(grid.step).toBe("grid");
+    expect(grid.current).toEqual({ key: "6:0", intensity: "soft" });
+  });
+
+  it("leaves a skipped current cell and opens the next one", () => {
+    const coverage = coverageOf([
+      cell(6, 0, {}, "skipped"),
+      cell(6, 1, { soft: "flagged-pending" }, "flagged"),
+      cell(5, 0, {}, "empty"),
+    ]);
+    const grid = wizardReducer(
+      { ...gridState(coverage, { key: "6:0", intensity: "soft" }), step: "summary", phase: "idle" },
+      { type: "BACK_TO_GRID" },
+    );
+    expect(grid.step).toBe("grid");
+    expect(grid.current).toEqual({ key: "6:1", intensity: "soft" });
+  });
+
+  it("opens the first cell when every cell is skipped", () => {
+    const coverage = coverageOf([
+      cell(6, 0, {}, "skipped"),
+      cell(6, 1, {}, "skipped"),
+      cell(5, 0, {}, "skipped"),
+    ]);
+    const grid = wizardReducer(
+      { ...gridState(coverage), step: "summary", phase: "idle", current: undefined },
+      { type: "BACK_TO_GRID" },
+    );
+    expect(grid.step).toBe("grid");
+    expect(grid.current).toEqual({ key: "6:0", intensity: "soft" });
+  });
+
+  it("stays on the summary when the profile has no cells", () => {
+    const grid = wizardReducer(
+      { ...initialWizardState(), step: "summary", order: [], coverage: new Map() },
+      { type: "BACK_TO_GRID" },
+    );
+    expect(grid.step).toBe("summary");
+    expect(grid.current).toBeUndefined();
+  });
+
   it("hydrates onto the grid when noise exists and onto the input check when it does not", () => {
     const withNoise = wizardReducer(initialWizardState(), {
       type: "HYDRATE",

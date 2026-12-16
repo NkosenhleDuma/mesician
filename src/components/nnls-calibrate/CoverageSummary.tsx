@@ -6,7 +6,7 @@ import { recomputeNoise } from "@/lib/audio-detection/profiles/rebuild";
 import type { ProfileRepository } from "@/lib/audio-detection/profiles/repository";
 import type { ProfileRecord } from "@/lib/audio-detection/profiles/schema";
 import type { BuildReport } from "@/lib/audio-detection/calibration/template-builder";
-import { DEFAULT_CALIBRATION_CONFIG, DEFAULT_FEATURE_CONFIG } from "@/lib/audio-detection/shared/config";
+import { DEFAULT_CALIBRATION_CONFIG, DEFAULT_DETECTOR_CONFIG, DEFAULT_FEATURE_CONFIG } from "@/lib/audio-detection/shared/config";
 import { featureFingerprint } from "@/lib/audio-detection/shared/fingerprint";
 import type { CellCoverage } from "@/lib/audio-detection/profiles/status";
 import type { NnlsWorkerClient } from "@/lib/audio-detection/worker/nnls-worker-client";
@@ -58,6 +58,7 @@ export function CoverageSummary({
     setError(null);
     setReport(null);
     try {
+      await client.init({ config: DEFAULT_DETECTOR_CONFIG });
       const plucks = await repo.listPlucks(profile.id);
       let floor = profile.noiseFloor ?? null;
       let rms = profile.noiseRms ?? 0;
