@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
 
+import { replayLabelledClips } from "@/lib/audio-detection/calibration/chord-replay";
+import { assertDependencies, assertLocked, assertSearchAccess } from "@/lib/audio-detection/calibration/chord-search";
 import { extractPluckFrames, rmsEnvelope } from "@/lib/audio-detection/calibration/frames";
 import { NoiseMeasurer, probePitchWindow } from "@/lib/audio-detection/calibration/noise";
 import { floatToInt16, int16ToFloat } from "@/lib/audio-detection/calibration/pcm";
@@ -77,6 +79,7 @@ let subscribeActivations = false;
 let liveTrace: TraceStore | null = null;
 let offlineStores: Array<{ key: string; store: TraceStore }> = [];
 let activeOfflineId = 0;
+let activeChordId = 0;
 let detailFft: Fft | null = null;
 let detailWindow: Float32Array | null = null;
 let detailFftSize = 0;
@@ -859,6 +862,14 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
       });
       return;
     }
+    case "scoreChordClips": {
+      if (!requireInit("scoreChordClips", msg.requestId)) return;
+      activeChordId = msg.requestId;
+      void scoreChordClips(msg).catch((err) => {
+        if (activeChordId === msg.requestId) fail("scoreChordClips", err, msg.requestId);
+      });
+      return;
+    }
     case "getFrame": {
       if (!requireInit("getFrame", msg.requestId)) return;
       postFrameDetail(msg.requestId, msg.source, msg.frameIndex, msg.topN ?? 6);
@@ -1555,6 +1566,75 @@ async function analyzeWithEngine(
     offline.flush(sinks);
     flush();
     post({ type: "offlineDone", requestId, frames, durationMs: performance.now() - started });
+  } finally {
+    created.solver.dispose();
+  }
+}
+
+async function scoreChordClips(msg: Extract<WorkerInbound, { type: "scoreChordClips" }>): Promise<void> {
+  assertSearchAccess(msg.purpose, msg.frozen, msg.clips.map((clip) => clip.label));
+  if (!compiled || !liveProfile || !profileSessionLoaded) throw new Error("load a profile before chord scoring");
+  const dictionary = compiled;
+  const profile = liveProfile;
+  const runConfig = msg.configOverride ? mergeDetectorConfig(config, msg.configOverride) : config;
+  assertLocked(config, runConfig);
+  assertDependencies(runConfig);
+  const created = await createBestSolver({
+    wasmBaseUrl,
+    preferred: runConfig.solver.backend,
+    F: dictionary.F,
+    K: dictionary.K,
+  });
+  if (activeChordId !== msg.requestId) {
+    created.solver.dispose();
+    return;
+  }
+  try {
+    const clips = replayLabelledClips(
+      msg.clips,
+      {
+        reset() {
+          created.solver.reset();
+        },
+        push(pcm, sampleRate) {
+          const summaries: FrameSummary[] = [];
+          const events: DetectorEvent[] = [];
+          const offline = new DetectionEngine({
+            dictionary,
+            profile,
+            config: runConfig,
+            featureFingerprint: dictionary.featureFingerprint,
+            solver: created.solver,
+            sourceRate: sampleRate,
+            mode: "offline",
+            session: liveSession ?? undefined,
+            now: () => 0,
+          });
+          const sinks: EngineSinks = {
+            onEvent(event) {
+              events.push(event);
+            },
+            onSummary(summary) {
+              summaries.push(summary);
+            },
+          };
+          const slice = 1024;
+          for (let offset = 0; offset < pcm.length; offset += slice) {
+            const end = Math.min(pcm.length, offset + slice);
+            offline.pushChunk(
+              { data: pcm.subarray(offset, end), startSample: offset, ctxFrameAtStart: offset, gap: false },
+              sinks,
+            );
+          }
+          offline.flush(sinks);
+          return { summaries, events };
+        },
+      },
+      msg.evaluation,
+      () => activeChordId !== msg.requestId,
+    );
+    if (activeChordId !== msg.requestId) return;
+    post({ type: "chordScoreResult", requestId: msg.requestId, clips });
   } finally {
     created.solver.dispose();
   }

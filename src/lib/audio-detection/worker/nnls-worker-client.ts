@@ -1,4 +1,5 @@
 import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
+import type { ChordClipScore, ChordLabel, EvaluationSpec } from "@/lib/audio-detection/debug/chord-metrics";
 import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
 import type { CellKey, CompiledDictionary, PluckQuality, PluckVerdict } from "@/lib/audio-detection/profiles/schema";
@@ -135,6 +136,12 @@ type RecordingJob = {
   reject: (err: Error) => void;
 };
 
+type ChordScoreJob = {
+  requestId: number;
+  resolve: (clips: Array<{ id: string; score: ChordClipScore }>) => void;
+  reject: (err: Error) => void;
+};
+
 function transfersOf(views: Array<ArrayBufferView | null | undefined>): Transferable[] {
   const seen = new Set<ArrayBuffer>();
   const out: Transferable[] = [];
@@ -169,6 +176,7 @@ export class NnlsWorkerClient {
   private readonly detailJobs = new Map<number, DetailJob>();
   private rangeJob: RangeJob | null = null;
   private recordingJob: RecordingJob | null = null;
+  private chordJob: ChordScoreJob | null = null;
   private readonly listeners = new Map<OutType, Set<Handler>>();
 
   private readonly onWorkerMessage = (ev: MessageEvent<WorkerOutbound>): void => {
@@ -290,6 +298,14 @@ export class NnlsWorkerClient {
       const job = this.rangeJob;
       this.rangeJob = null;
       job.reject(new Error(msg.message));
+    } else if (msg.type === "chordScoreResult" && this.chordJob && msg.requestId === this.chordJob.requestId) {
+      const job = this.chordJob;
+      this.chordJob = null;
+      job.resolve(msg.clips);
+    } else if (msg.type === "error" && this.chordJob && msg.requestId === this.chordJob.requestId) {
+      const job = this.chordJob;
+      this.chordJob = null;
+      job.reject(new Error(msg.message));
     } else if (msg.type === "recording" && this.recordingJob && msg.requestId === this.recordingJob.requestId) {
       const job = this.recordingJob;
       this.recordingJob = null;
@@ -356,6 +372,11 @@ export class NnlsWorkerClient {
     if (this.recordingJob) {
       const job = this.recordingJob;
       this.recordingJob = null;
+      job.reject(new Error(message));
+    }
+    if (this.chordJob) {
+      const job = this.chordJob;
+      this.chordJob = null;
       job.reject(new Error(message));
     }
     this.emit({ type: "error", stage: "worker", message });
@@ -442,6 +463,49 @@ export class NnlsWorkerClient {
         worker.postMessage(msg, [arrayBufferOf(owned)]);
       } catch (err) {
         this.offline = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  scoreChordClips(
+    clips: Array<{ id: string; pcm: Float32Array; sampleRate: number; label: ChordLabel }>,
+    opts: {
+      purpose: "development" | "validation";
+      frozen: boolean;
+      configOverride?: DeepPartial<DetectorConfig>;
+      evaluation?: EvaluationSpec;
+    },
+  ): Promise<Array<{ id: string; score: ChordClipScore }>> {
+    if (this.chordJob) {
+      const previous = this.chordJob;
+      this.chordJob = null;
+      previous.reject(new Error("cancelled"));
+    }
+    const worker = this.requireWorker();
+    const requestId = ++this.requestSeq;
+    const owned = clips.map((clip) => ({
+      ...clip,
+      pcm: clip.pcm.byteOffset === 0 && clip.pcm.byteLength === clip.pcm.buffer.byteLength ? clip.pcm : clip.pcm.slice(),
+    }));
+    return new Promise((resolve, reject) => {
+      this.chordJob = { requestId, resolve, reject };
+      try {
+        const msg: WorkerInbound = {
+          type: "scoreChordClips",
+          requestId,
+          purpose: opts.purpose,
+          frozen: opts.frozen,
+          clips: owned,
+          configOverride: opts.configOverride,
+          evaluation: opts.evaluation,
+        };
+        worker.postMessage(
+          msg,
+          owned.map((clip) => arrayBufferOf(clip.pcm)),
+        );
+      } catch (err) {
+        this.chordJob = null;
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -787,6 +851,10 @@ export class NnlsWorkerClient {
     if (this.recordingJob) {
       this.recordingJob.reject(new Error("NNLS worker disposed"));
       this.recordingJob = null;
+    }
+    if (this.chordJob) {
+      this.chordJob.reject(new Error("NNLS worker disposed"));
+      this.chordJob = null;
     }
     this.worker?.terminate();
     this.worker = null;

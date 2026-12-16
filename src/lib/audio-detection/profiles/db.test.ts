@@ -17,12 +17,17 @@ describe("detector db", () => {
     resetDetectorDbCache();
   });
 
-  it("opens the seven stores and their indexes", async () => {
+  it("opens the twelve stores and their indexes", async () => {
     const factory = new IDBFactory();
     const db = await openDetectorDb(factory);
     expect(db.name).toBe(DB_NAME);
     expect([...db.objectStoreNames].sort()).toEqual([
       "audio",
+      "chordAudio",
+      "chordDatasets",
+      "chordRuns",
+      "chordTakes",
+      "chordTrials",
       "detectorProfiles",
       "dictionaries",
       "plucks",
@@ -30,7 +35,20 @@ describe("detector db", () => {
       "sessions",
       "traces",
     ]);
-    const tx = db.transaction(["profiles", "plucks", "audio", "dictionaries", "sessions", "traces", "detectorProfiles"]);
+    const tx = db.transaction([
+      "profiles",
+      "plucks",
+      "audio",
+      "dictionaries",
+      "sessions",
+      "traces",
+      "detectorProfiles",
+      "chordDatasets",
+      "chordTakes",
+      "chordAudio",
+      "chordRuns",
+      "chordTrials",
+    ]);
     expect(indexNames(tx.objectStore("profiles"))).toEqual(["byUpdated"]);
     expect(indexNames(tx.objectStore("plucks")).sort()).toEqual(["byPosition", "byProfile"]);
     expect(indexNames(tx.objectStore("audio")).sort()).toEqual(["byPluck", "byProfile"]);
@@ -38,6 +56,11 @@ describe("detector db", () => {
     expect(indexNames(tx.objectStore("sessions"))).toEqual(["byProfile"]);
     expect(indexNames(tx.objectStore("traces")).sort()).toEqual(["byCreated", "byProfile"]);
     expect(indexNames(tx.objectStore("detectorProfiles"))).toEqual(["byUpdated"]);
+    expect(indexNames(tx.objectStore("chordDatasets"))).toEqual(["byGuitar"]);
+    expect(indexNames(tx.objectStore("chordTakes"))).toEqual(["byDataset"]);
+    expect(indexNames(tx.objectStore("chordAudio"))).toEqual(["byDataset"]);
+    expect(indexNames(tx.objectStore("chordRuns"))).toEqual(["byDataset"]);
+    expect(indexNames(tx.objectStore("chordTrials"))).toEqual(["byRun"]);
     db.close();
   });
 

@@ -146,6 +146,11 @@ export function CoverageSummary({
         <Link href={`/dev/detector/nnls?profile=${profile.id}`} className={ghostButtonClass}>
           Playground
         </Link>
+        {profile.status === "ready" && profile.dictionaryId ? (
+          <Link href={`/dev/detector/nnls/calibrate?profile=${profile.id}&chord=1`} className={ghostButtonClass}>
+            Chord calibration only
+          </Link>
+        ) : null}
       </div>
       {progress && building ? (
         <div className="space-y-1">

@@ -21,11 +21,13 @@ export function CalibrateLoader({
   edit = false,
   create = false,
   fixture,
+  chord = false,
 }: {
   profileId?: string;
   edit?: boolean;
   create?: boolean;
   fixture?: string;
+  chord?: boolean;
 }) {
-  return <CalibrateWizard profileId={profileId} edit={edit} create={create} fixture={fixture} />;
+  return <CalibrateWizard profileId={profileId} edit={edit} create={create} fixture={fixture} chord={chord} />;
 }

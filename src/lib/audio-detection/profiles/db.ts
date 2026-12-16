@@ -1,8 +1,21 @@
 import { wrap, type DBSchema, type IDBPDatabase } from "idb";
-import type { AudioRecord, CompiledDictionary, DetectorProfileRecord, PluckRecord, ProfileRecord, SessionRecord, TraceRecord } from "./schema";
+import type {
+  AudioRecord,
+  ChordAudioRecord,
+  ChordDatasetRecord,
+  ChordRunRecord,
+  ChordTakeRecord,
+  ChordTrialRecord,
+  CompiledDictionary,
+  DetectorProfileRecord,
+  PluckRecord,
+  ProfileRecord,
+  SessionRecord,
+  TraceRecord,
+} from "./schema";
 
 export const DB_NAME = "mesician-detector";
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export interface DetectorDB extends DBSchema {
   profiles: { key: string; value: ProfileRecord; indexes: { byUpdated: string } };
@@ -20,6 +33,11 @@ export interface DetectorDB extends DBSchema {
   sessions: { key: string; value: SessionRecord; indexes: { byProfile: string } };
   traces: { key: string; value: TraceRecord; indexes: { byProfile: string; byCreated: string } };
   detectorProfiles: { key: string; value: DetectorProfileRecord; indexes: { byUpdated: string } };
+  chordDatasets: { key: string; value: ChordDatasetRecord; indexes: { byGuitar: string } };
+  chordTakes: { key: string; value: ChordTakeRecord; indexes: { byDataset: string } };
+  chordAudio: { key: string; value: ChordAudioRecord; indexes: { byDataset: string } };
+  chordRuns: { key: string; value: ChordRunRecord; indexes: { byDataset: string } };
+  chordTrials: { key: string; value: ChordTrialRecord; indexes: { byRun: string } };
 }
 
 export type StorageErrorCode = "quota" | "unavailable" | "blocked" | "version" | "not-found" | "unknown";
@@ -94,6 +112,18 @@ function upgradeDatabase(database: IDBPDatabase<DetectorDB>, oldVersion: number)
   if (oldVersion < 2) {
     const detectorProfiles = database.createObjectStore("detectorProfiles", { keyPath: "id" });
     detectorProfiles.createIndex("byUpdated", "updatedAt");
+  }
+  if (oldVersion < 3) {
+    const datasets = database.createObjectStore("chordDatasets", { keyPath: "id" });
+    datasets.createIndex("byGuitar", "guitarProfileId");
+    const takes = database.createObjectStore("chordTakes", { keyPath: "id" });
+    takes.createIndex("byDataset", "datasetId");
+    const chordAudio = database.createObjectStore("chordAudio", { keyPath: "id" });
+    chordAudio.createIndex("byDataset", "datasetId");
+    const runs = database.createObjectStore("chordRuns", { keyPath: "id" });
+    runs.createIndex("byDataset", "datasetId");
+    const trials = database.createObjectStore("chordTrials", { keyPath: "id" });
+    trials.createIndex("byRun", "runId");
   }
 }
 

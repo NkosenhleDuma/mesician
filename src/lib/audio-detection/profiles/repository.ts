@@ -73,7 +73,13 @@ export interface ProfileRepository {
   putProfileTree(tree: ImportedProfileTree, currentFingerprint: string): Promise<ProfileRecord>;
   listDetectorProfiles(): Promise<DetectorProfileView[]>;
   getDetectorProfile(id: string): Promise<DetectorProfileView | undefined>;
-  createDetectorProfile(input: { name: string; settings: DetectorConfig; basedOnPreset?: string; id?: string }): Promise<DetectorProfileRecord>;
+  createDetectorProfile(input: {
+    name: string;
+    settings: DetectorConfig;
+    basedOnPreset?: string;
+    id?: string;
+    optimisation?: import("./schema").OptimisationProvenance;
+  }): Promise<DetectorProfileRecord>;
   duplicateDetectorProfile(id: string, newName?: string): Promise<DetectorProfileRecord>;
   renameDetectorProfile(id: string, name: string): Promise<void>;
   saveDetectorProfile(id: string, settings: DetectorConfig): Promise<DetectorProfileRecord>;

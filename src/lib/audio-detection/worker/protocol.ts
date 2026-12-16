@@ -1,4 +1,5 @@
 import type { BuildReport, TemplateBuildInput } from "@/lib/audio-detection/calibration/template-builder";
+import type { ChordClipScore, ChordLabel, EvaluationSpec } from "@/lib/audio-detection/debug/chord-metrics";
 import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
 import type { BenchResult } from "@/lib/audio-detection/nnls/benchmark";
 import type { CellKey, PluckQuality, PluckVerdict, CompiledDictionary } from "@/lib/audio-detection/profiles/schema";
@@ -56,6 +57,19 @@ export type WorkerInbound =
       traceKey?: string;
       configOverride?: DeepPartial<DetectorConfig>;
       backend?: SolverBackendName;
+    }
+  /**
+   * Score labelled chord clips with one solver. Development calls must carry only development labels.
+   * Validation calls are rejected until `frozen` is set.
+   */
+  | {
+      type: "scoreChordClips";
+      requestId: number;
+      purpose: "development" | "validation";
+      frozen: boolean;
+      clips: Array<{ id: string; pcm: Float32Array; sampleRate: number; label: ChordLabel }>;
+      configOverride?: DeepPartial<DetectorConfig>;
+      evaluation?: EvaluationSpec;
     }
   /** Recompute one stored frame. `source` is the live ring or an offline `traceKey`. */
   | {
@@ -199,6 +213,8 @@ export type WorkerOutbound =
   | { type: "offlineProgress"; requestId: number; done: number; total: number }
   /** Offline analysis finished. `durationMs` is processing time. */
   | { type: "offlineDone"; requestId: number; frames: number; durationMs: number }
+  /** Compact scores for `scoreChordClips`. Summaries stay in the worker. */
+  | { type: "chordScoreResult"; requestId: number; clips: Array<{ id: string; score: ChordClipScore }> }
   /** One stored frame, recomputed from analysis-rate samples. Arrays are transferred. */
   | {
       type: "frameDetail";

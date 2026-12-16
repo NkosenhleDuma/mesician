@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DetectorEvent, FrameSummary } from "@/lib/audio-detection/detector/detector";
+import type { SplitScore } from "@/lib/audio-detection/debug/chord-metrics";
 import { FeatureConfigSchema, type DetectorConfig } from "@/lib/audio-detection/shared/config";
 import type { ColumnInfo, GuitarProfile, Intensity, StringNumber } from "@/lib/audio-detection/shared/types";
 
@@ -139,6 +140,8 @@ export interface DetectorProfileRecord {
   createdAt: string;
   updatedAt: string;
   basedOnPreset?: string;
+  /** Set when this row was saved from a chord-calibration run. Absent on hand-edited presets. */
+  optimisation?: OptimisationProvenance;
 }
 
 export interface TraceRecord {
@@ -304,3 +307,180 @@ export const ProfileFileSchema = z.object({
 });
 
 export type ProfileFileJson = z.infer<typeof ProfileFileSchema>;
+
+export type ChordSplit = "development" | "repeat_validation" | "unseen_validation" | "regression";
+
+export type ChordExerciseRole = "optimisation" | "unseen" | "regression";
+
+export type ChordQuality = "confirmed" | "suspect" | "rejected";
+
+export type ChordCapture = "microphone";
+
+export interface ChordFret {
+  string: StringNumber;
+  fret: number;
+}
+
+export interface ChordRelativeEvent extends ChordFret {
+  startOffsetMs: number;
+  durationMs: number;
+}
+
+export interface ChordExercise {
+  id: string;
+  name: string;
+  role: ChordExerciseRole;
+  category: string;
+  direction: "down" | "up" | "pluck";
+  intensity: "soft" | "normal";
+  positions: ChordFret[];
+  silentStrings: StringNumber[];
+  kind: "chord" | "events";
+  attacksExpected: number;
+  relativeEvents?: ChordRelativeEvent[];
+}
+
+export interface ChordOmittedShape {
+  id: string;
+  name: string;
+  reason: string;
+  replacement: ChordExercise;
+}
+
+export interface ChordDatasetRecord {
+  id: string;
+  revision: number;
+  guitarProfileId: string;
+  dictionaryId: string;
+  dictionaryFingerprint: string;
+  exercises: ChordExercise[];
+  omitted: ChordOmittedShape[];
+  takeIds: string[];
+  schemaVersion: 1;
+  status: "recording" | "ready" | "optimising" | "complete";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChordAudioRecord {
+  id: string;
+  datasetId: string;
+  sampleRate: 22050;
+  pcm: Int16Array;
+}
+
+export interface ChordTakeRecord {
+  id: string;
+  datasetId: string;
+  exerciseId: string;
+  role: ChordExerciseRole;
+  pass: 1 | 2 | null;
+  split: ChordSplit;
+  pcmId: string;
+  pcmHash: string;
+  sampleRate: 22050;
+  expectedPositions: ChordFret[];
+  expectedSilentStrings: StringNumber[];
+  kind: "chord" | "events";
+  attacksExpected: number;
+  relativeEvents?: ChordRelativeEvent[];
+  onsetSample: number;
+  stableStartSample: number;
+  stableEndSample: number;
+  quality: ChordQuality;
+  qualityFlags: string[];
+  capture: ChordCapture;
+  createdAt: string;
+}
+
+export interface ChordRuntimeSample {
+  label: "desktop" | "low-power";
+  userAgent: string;
+  p95Ms: number;
+  acquisitionMs: number | null;
+  at: string;
+}
+
+export interface ChordSplitPair {
+  baseline: SplitScore;
+  candidate: SplitScore;
+}
+
+export interface ChordGateReport {
+  status: "passed" | "failed" | "insufficient";
+  evidence: "real" | "unverified";
+  reasons: string[];
+  warnings: string[];
+  pass2: ChordSplitPair;
+  unseen: ChordSplitPair;
+  combined: ChordSplitPair;
+  regression: ChordSplitPair | null;
+  objective: { baseline: number; candidate: number };
+  runtimeSamples: ChordRuntimeSample[];
+}
+
+export interface OptimisationProvenance {
+  parentDetectorId: string;
+  parentDetectorRevision: number;
+  guitarProfileId: string;
+  dictionaryFingerprint: string;
+  runId: string;
+  datasetId: string;
+  datasetRevision: number;
+  baselineSnapshot: DetectorConfig;
+  validationStatus: "passed" | "failed" | "insufficient";
+  reportId: string;
+  evidence: "real" | "unverified";
+  stale?: boolean;
+}
+
+export interface ChordEvaluationSpec {
+  version: number;
+  stableDelayMs: number;
+  eventWindowMs: number;
+  weights: { positionF1: number; exactVoicing: number; wrongString: number; stability: number };
+  stabilityPerSecond: number;
+  gates: {
+    positionF1Gain: number;
+    exactVoicingGain: number;
+    nonInferior: number;
+    switchTolerance: number;
+    p95Ms: number;
+    acquisitionMs: number;
+  };
+}
+
+export interface ChordRunRecord {
+  id: string;
+  datasetId: string;
+  datasetRevision: number;
+  guitarProfileId: string;
+  dictionaryFingerprint: string;
+  sourceDetectorId: string;
+  sourceDetectorRevision: number;
+  seed: number;
+  registryVersion: number;
+  budget: number;
+  baselineSettings: DetectorConfig;
+  evaluation: ChordEvaluationSpec;
+  status: "running" | "paused" | "frozen" | "validated";
+  finalistFrozen: boolean;
+  finalistSettings?: DetectorConfig;
+  finalistTrialId?: string;
+  completedTrialIds: string[];
+  validation?: ChordGateReport;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChordTrialRecord {
+  id: string;
+  runId: string;
+  index: number;
+  phase: "baseline" | "coarse" | "refine";
+  settings: DetectorConfig;
+  settingsFingerprint: string;
+  developmentScore: number;
+  feasible: boolean;
+  metrics: SplitScore;
+}

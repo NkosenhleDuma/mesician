@@ -175,6 +175,15 @@ export function ProfileManager({
               <button type="button" className={primaryButtonClass} onClick={() => openProfile(profile.id)}>
                 Open
               </button>
+              {profile.status === "ready" && profile.dictionaryId ? (
+                <button
+                  type="button"
+                  className={ghostButtonClass}
+                  onClick={() => router.push(`/dev/detector/nnls/calibrate?profile=${profile.id}&chord=1`)}
+                >
+                  Chord calibration only
+                </button>
+              ) : null}
               <button type="button" className={ghostButtonClass} onClick={() => openProfile(profile.id, true)}>
                 Edit setup
               </button>

@@ -201,3 +201,12 @@ export function frameDiagnostics(summaries: readonly FrameSummary[]): FrameDiagn
     frames: summaries.length,
   };
 }
+
+export {
+  aggregateChordScores,
+  chordObjective,
+  emptySplitScore,
+  EVALUATION_SPEC,
+  HOP_BUDGET_MS,
+  scoreChordClip,
+} from "./chord-metrics";

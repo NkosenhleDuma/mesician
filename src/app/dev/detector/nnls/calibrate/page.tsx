@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 export default async function NnlsCalibratePage({
   searchParams,
 }: {
-  searchParams: Promise<{ profile?: string; edit?: string; new?: string; fixture?: string }>;
+  searchParams: Promise<{ profile?: string; edit?: string; new?: string; fixture?: string; chord?: string }>;
 }) {
   if (!isNnlsPlaygroundEnabled()) notFound();
   const session = await getSession();
@@ -25,6 +25,7 @@ export default async function NnlsCalibratePage({
         edit={query.edit === "1"}
         create={query.new === "1"}
         fixture={query.fixture}
+        chord={query.chord === "1"}
       />
     </div>
   );

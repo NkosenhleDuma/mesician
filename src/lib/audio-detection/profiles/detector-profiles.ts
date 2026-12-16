@@ -9,7 +9,7 @@ import {
 } from "@/lib/audio-detection/shared/config";
 import { LEGACY_PRESET_ID, STABILISED_PRESET_ID } from "@/lib/audio-detection/shared/detector-settings";
 import { StorageError, toStorageError, type DetectorDB } from "./db";
-import type { DetectorProfileRecord } from "./schema";
+import type { DetectorProfileRecord, OptimisationProvenance } from "./schema";
 
 export type DetectorProfileView = DetectorProfileRecord & {
   builtin: boolean;
@@ -64,6 +64,22 @@ const DetectorProfileFileSchema = z.object({
     createdAt: z.string(),
     updatedAt: z.string(),
     basedOnPreset: z.string().optional(),
+    optimisation: z
+      .object({
+        parentDetectorId: z.string(),
+        parentDetectorRevision: z.number(),
+        guitarProfileId: z.string(),
+        dictionaryFingerprint: z.string(),
+        runId: z.string(),
+        datasetId: z.string(),
+        datasetRevision: z.number(),
+        baselineSnapshot: z.unknown(),
+        validationStatus: z.enum(["passed", "failed", "insufficient"]),
+        reportId: z.string(),
+        evidence: z.enum(["real", "unverified"]),
+        stale: z.boolean().optional(),
+      })
+      .optional(),
   }),
 });
 
@@ -96,6 +112,7 @@ export function exportDetectorProfile(profile: DetectorProfileRecord): string {
       createdAt: profile.createdAt,
       updatedAt: profile.updatedAt,
       ...(profile.basedOnPreset ? { basedOnPreset: profile.basedOnPreset } : {}),
+      ...(profile.optimisation ? { optimisation: profile.optimisation } : {}),
     },
   });
 }
@@ -110,15 +127,22 @@ export function parseDetectorProfileFile(json: string): DetectorProfileRecord {
   const file = DetectorProfileFileSchema.safeParse(parsed);
   if (!file.success) throw new Error("Detector profile file failed validation");
   if (isBuiltinDetectorId(file.data.profile.id)) throw new Error("Imported ids cannot replace a built-in preset");
-  const settings = parseSettings(file.data.profile.settings);
-  return { ...file.data.profile, settings };
+  const { optimisation: rawOptimisation, ...profile } = file.data.profile;
+  const settings = parseSettings(profile.settings);
+  const optimisation = rawOptimisation
+    ? { ...rawOptimisation, baselineSnapshot: parseSettings(rawOptimisation.baselineSnapshot) }
+    : undefined;
+  return { ...profile, settings, ...(optimisation ? { optimisation } : {}) };
 }
 
 type Db = IDBPDatabase<DetectorDB>;
 
 export function detectorProfileApi(database: () => Promise<Db>) {
   function hydrate(row: DetectorProfileRecord): DetectorProfileRecord {
-    return { ...row, settings: parseSettings(row.settings) };
+    const optimisation = row.optimisation
+      ? { ...row.optimisation, baselineSnapshot: parseSettings(row.optimisation.baselineSnapshot, row.settings) }
+      : undefined;
+    return { ...row, settings: parseSettings(row.settings), ...(optimisation ? { optimisation } : {}) };
   }
 
   async function rows(): Promise<DetectorProfileRecord[]> {
@@ -150,18 +174,28 @@ export function detectorProfileApi(database: () => Promise<Db>) {
       }
     },
 
-    async create(input: { name: string; settings: DetectorConfig; basedOnPreset?: string; id?: string }): Promise<DetectorProfileRecord> {
+    async create(input: {
+      name: string;
+      settings: DetectorConfig;
+      basedOnPreset?: string;
+      id?: string;
+      optimisation?: OptimisationProvenance;
+    }): Promise<DetectorProfileRecord> {
       try {
         const now = new Date().toISOString();
+        const settings = parseSettings(input.settings);
         const record: DetectorProfileRecord = {
           id: input.id ?? crypto.randomUUID(),
           name: input.name,
           schemaVersion: 1,
           revision: 1,
-          settings: parseSettings(input.settings),
+          settings,
           createdAt: now,
           updatedAt: now,
           ...(input.basedOnPreset ? { basedOnPreset: input.basedOnPreset } : {}),
+          ...(input.optimisation
+            ? { optimisation: { ...input.optimisation, baselineSnapshot: parseSettings(input.optimisation.baselineSnapshot, settings) } }
+            : {}),
         };
         if (isBuiltinDetectorId(record.id)) throw new Error("Built-in preset ids are reserved");
         const connection = await database();
@@ -212,7 +246,11 @@ export function detectorProfileApi(database: () => Promise<Db>) {
         const connection = await database();
         const row = await connection.get("detectorProfiles", id);
         if (!row) throw new StorageError("not-found", `Detector profile ${id} not found`);
-        row.settings = parseSettings(settings, row.settings);
+        const next = parseSettings(settings, row.settings);
+        if (row.optimisation && JSON.stringify(next) !== JSON.stringify(parseSettings(row.settings))) {
+          row.optimisation = { ...row.optimisation, validationStatus: "insufficient", stale: true };
+        }
+        row.settings = next;
         row.updatedAt = new Date().toISOString();
         row.revision += 1;
         await connection.put("detectorProfiles", row);

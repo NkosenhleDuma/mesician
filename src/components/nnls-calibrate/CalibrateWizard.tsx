@@ -19,6 +19,7 @@ import { expectedPluckHz } from "@/lib/audio-detection/calibration/quality";
 import { defaultProfileStrings, midiAt, noteName, parsePositionKey } from "@/lib/audio-detection/shared/tuning";
 import { CaptureControls } from "./CaptureControls";
 import { CapturePrompt } from "./CapturePrompt";
+import { ChordCalibrateFlow } from "./ChordCalibrateFlow";
 import { CoverageSummary } from "./CoverageSummary";
 import { fixtureCoverage } from "./fixture-coverage";
 import { FretboardGrid } from "./FretboardGrid";
@@ -34,11 +35,13 @@ export function CalibrateWizard({
   edit = false,
   create = false,
   fixture,
+  chord = false,
 }: {
   profileId?: string;
   edit?: boolean;
   create?: boolean;
   fixture?: string;
+  chord?: boolean;
 }) {
   const router = useRouter();
   const repo = useMemo(() => createProfileRepository(), []);
@@ -225,6 +228,19 @@ export function CalibrateWizard({
   if (fixture === "grid") return <FixtureGrid onSelect={() => undefined} onInspect={() => undefined} />;
 
   if (loadError) return <p className="text-sm text-red-300">{loadError}</p>;
+
+  if (chord && profile) {
+    return (
+      <ChordCalibrateFlow
+        profile={profile}
+        repo={repo}
+        client={session.client}
+        audioRunning={session.state === "running"}
+        onStartAudio={startFromProfile}
+        onExit={() => router.push(`/dev/detector/nnls/calibrate?profile=${profile.id}`)}
+      />
+    );
+  }
 
   if (edit && profile) {
     return (
