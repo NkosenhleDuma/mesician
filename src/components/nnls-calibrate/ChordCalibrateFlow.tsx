@@ -52,6 +52,7 @@ import { TakeWaveform } from "./TakeWaveform";
 import { ghostButtonClass, primaryButtonClass } from "./ui";
 
 const PHASES: ChordPhase[] = ["catalogue", "pass1", "pass2", "heldout", "review", "search", "results"];
+const CAPTURE_SEC = 15;
 
 export function ChordCalibrateFlow({
   profile,
@@ -90,6 +91,8 @@ export function ChordCalibrateFlow({
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [pending, setPending] = useState<{ pcm: Int16Array; flags: string[]; auto: "confirmed" | "rejected"; onsetSample: number; stableStartMs: number; stableEndMs: number } | null>(null);
   const [comparison, setComparison] = useState<string | null>(null);
+  const stoppingRef = useRef(false);
+  const finishRecordingRef = useRef<() => Promise<void>>(async () => undefined);
 
   useEffect(() => {
     if (!recording) return;
@@ -98,6 +101,13 @@ export function ChordCalibrateFlow({
     const id = window.setInterval(() => setRecordedMs(performance.now() - started), 100);
     return () => window.clearInterval(id);
   }, [recording]);
+
+  useEffect(() => {
+    if (!recording || !client) return;
+    return client.on("recordingLimit", () => {
+      void finishRecordingRef.current();
+    });
+  }, [recording, client]);
 
   useEffect(() => {
     let alive = true;
@@ -176,12 +186,13 @@ export function ChordCalibrateFlow({
     if (!client || !audioRunning) return;
     setPending(null);
     setError(null);
-    client.startRecording(3);
+    client.startRecording(CAPTURE_SEC);
     setRecording(true);
   };
 
   const finishRecording = async () => {
-    if (!client) return;
+    if (!client || stoppingRef.current) return;
+    stoppingRef.current = true;
     setRecording(false);
     try {
       const result = await client.stopRecording();
@@ -199,8 +210,11 @@ export function ChordCalibrateFlow({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      stoppingRef.current = false;
     }
   };
+  finishRecordingRef.current = finishRecording;
 
   const savePending = async (choice: "accept" | "suspect") => {
     if (!dataset || !current || !pending) return;
@@ -646,13 +660,13 @@ export function ChordCalibrateFlow({
             <ChordChart frets={displayFrets(current)} label={current.name} />
             <div className="min-w-0 flex-1 space-y-3">
               <p className="text-sm text-zinc-300">
-                {queue.length} remaining · {current.name} · {current.direction} strum · {current.attacksExpected === 2 ? "play it twice" : "one attack, then hold"}
+                {queue.length} remaining · {current.name} · {current.direction} strum · {current.attacksExpected === 2 ? "play it twice" : "strum when ready, then hold"}
               </p>
               {phase === "pass1" || phase === "pass2" || phase === "heldout" ? (
                 <PassShapes exercises={exercisesForPhase(dataset.exercises, phase)} takes={takes} pass={currentPass} currentId={current.id} />
               ) : null}
               {audioRunning ? <LevelMeter meter={meter} gain={gain} /> : null}
-              {recording ? <p className="text-sm text-amber-200">Recording · {(recordedMs / 1000).toFixed(1)} s</p> : null}
+              {recording ? <p className="text-sm text-amber-200">Recording · {(recordedMs / 1000).toFixed(1)} / {CAPTURE_SEC} s</p> : null}
               {audioRunning ? (
                 recording ? (
                   <button type="button" className={primaryButtonClass} onClick={() => void finishRecording()}>

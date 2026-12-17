@@ -83,7 +83,7 @@ let activeChordId = 0;
 let detailFft: Fft | null = null;
 let detailWindow: Float32Array | null = null;
 let detailFftSize = 0;
-let recording: { maxSamples: number; chunks: Int16Array[]; samples: number; events: DetectorEvent[] } | null = null;
+let recording: { maxSamples: number; chunks: Int16Array[]; samples: number; events: DetectorEvent[]; capped: boolean } | null = null;
 let pendingSummary: FrameSummary | null = null;
 let reportedBackend: SolverBackendName = "ts";
 let coldNext = true;
@@ -887,7 +887,7 @@ function handle(msg: WorkerInbound, ev: MessageEvent): void {
     }
     case "stopRecording": {
       if (!requireInit("stopRecording", msg.requestId)) return;
-      finishRecording(msg.requestId, false);
+      finishRecording(msg.requestId);
       return;
     }
     case "loadSyntheticDictionary": {
@@ -1276,24 +1276,26 @@ function startRecording(maxSec: number): void {
     chunks: [],
     samples: 0,
     events: [],
+    capped: false,
   };
 }
 
 function appendRecording(data: Float32Array): void {
   const take = recording;
-  if (!take) return;
+  if (!take || take.capped) return;
   const room = take.maxSamples - take.samples;
-  if (room <= 0) {
-    finishRecording(0, true);
-    return;
+  const count = Math.min(Math.max(room, 0), data.length);
+  if (count > 0) {
+    take.chunks.push(floatToInt16(data.subarray(0, count)));
+    take.samples += count;
   }
-  const count = Math.min(room, data.length);
-  take.chunks.push(floatToInt16(data.subarray(0, count)));
-  take.samples += count;
-  if (take.samples >= take.maxSamples) finishRecording(0, true);
+  if (take.samples >= take.maxSamples) {
+    take.capped = true;
+    post({ type: "recordingLimit" });
+  }
 }
 
-function finishRecording(requestId: number, limit: boolean): void {
+function finishRecording(requestId: number): void {
   const take = recording;
   recording = null;
   if (!take) {
@@ -1320,7 +1322,6 @@ function finishRecording(requestId: number, limit: boolean): void {
     { type: "recording", requestId, pcm, sampleRate: sourceRate, durationMs, liveEvents: take.events },
     transferable([pcm]),
   );
-  if (limit) post({ type: "recordingLimit" });
 }
 
 function cloneEvent(event: DetectorEvent): DetectorEvent {

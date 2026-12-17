@@ -49,19 +49,27 @@ export function assessTake(
   if (pcm.length > 0 && peak < 800) flags.push("quiet");
   const threshold = Math.max(1200, peak * 0.25);
   const release = threshold * 0.4;
+  const gapSamples = Math.round((150 / 1000) * sampleRate);
   let attacks = 0;
   let inBurst = false;
+  let below = 0;
   let onset = 0;
   for (let index = 0; index < pcm.length; index++) {
     const magnitude = Math.abs(pcm[index] ?? 0);
     if (magnitude >= threshold) {
       if (!inBurst) {
-        if (attacks === 0) onset = index;
-        attacks += 1;
+        if (attacks === 0 || below >= gapSamples) {
+          if (attacks === 0) onset = index;
+          attacks += 1;
+        }
         inBurst = true;
       }
+      below = 0;
     } else if (magnitude < release) {
       inBurst = false;
+      below += 1;
+    } else if (!inBurst) {
+      below = 0;
     }
   }
   if (attacks > attacksExpected) flags.push("multiple-attacks");

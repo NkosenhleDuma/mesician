@@ -2,9 +2,9 @@
 
 import { chartWindow } from "@/lib/audio-detection/calibration/chord-catalogue";
 
-const STRINGS = ["E", "A", "D", "G", "B", "e"] as const;
+const TOP_TO_BOTTOM = ["e", "B", "G", "D", "A", "E"] as const;
 
-/** Low E at the top. Muted strings are an x, open strings an o, fretted notes a dot. */
+/** High e at the top. Muted strings are an x, open strings an o, fretted notes a dot. */
 export function ChordChart({ frets, label }: { frets: readonly (number | "x")[]; label: string }) {
   const frame = chartWindow(frets);
   const width = 168;
@@ -16,6 +16,7 @@ export function ChordChart({ frets, label }: { frets: readonly (number | "x")[];
   const stringGap = (height - top - bottom) / 5;
   const fretW = (width - left - right) / frame.span;
   const gridRight = left + frame.span * fretW;
+  const yOf = (stringFromLow: number) => top + (TOP_TO_BOTTOM.length - 1 - stringFromLow) * stringGap;
 
   return (
     <svg
@@ -24,8 +25,8 @@ export function ChordChart({ frets, label }: { frets: readonly (number | "x")[];
       role="img"
       aria-label={`${label}, frets ${frets.join(" ")}`}
     >
-      {STRINGS.map((name, index) => {
-        const y = top + index * stringGap;
+      {TOP_TO_BOTTOM.map((name, fromTop) => {
+        const y = top + fromTop * stringGap;
         return (
           <text key={`name-${name}`} x="2" y={y + 3} className="fill-zinc-500" fontSize="9">
             {name}
@@ -46,12 +47,12 @@ export function ChordChart({ frets, label }: { frets: readonly (number | "x")[];
         const x = left + (index + 1) * fretW;
         return <line key={index} x1={x} y1={top} x2={x} y2={top + 5 * stringGap} stroke="currentColor" strokeWidth="1" />;
       })}
-      {STRINGS.map((name, index) => {
-        const y = top + index * stringGap;
-        return <line key={`string-${name}`} x1={left} y1={y} x2={gridRight} y2={y} stroke="currentColor" strokeWidth={index < 3 ? 1.4 : 1} />;
+      {TOP_TO_BOTTOM.map((name, fromTop) => {
+        const y = top + fromTop * stringGap;
+        return <line key={`string-${name}`} x1={left} y1={y} x2={gridRight} y2={y} stroke="currentColor" strokeWidth={fromTop >= 3 ? 1.4 : 1} />;
       })}
       {frets.map((fret, index) => {
-        const y = top + index * stringGap;
+        const y = yOf(index);
         if (fret === "x") {
           return (
             <text key={`x-${index}`} x={left - 14} y={y + 3} className="fill-zinc-300" fontSize="10" textAnchor="middle">

@@ -217,6 +217,15 @@ describe("chord session", () => {
     for (let index = 14000; index < 20000; index++) twice[index] = 6000;
     expect(assessTake(twice, rate, 1).flags).toContain("multiple-attacks");
     expect(assessTake(twice, rate, 2).quality).toBe("confirmed");
+    const strum = new Int16Array(rate * 2);
+    const spike = Math.round(rate * 0.02);
+    for (let hit = 0; hit < 6; hit++) {
+      const start = 4000 + hit * spike;
+      for (let index = start; index < start + 80; index++) strum[index] = 6000;
+    }
+    const strummed = assessTake(strum, rate, 1);
+    expect(strummed.flags).not.toContain("multiple-attacks");
+    expect(strummed.quality).toBe("confirmed");
   });
 });
 
